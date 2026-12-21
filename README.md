@@ -52,7 +52,10 @@ All scripts are secret-free and rely on standard AWS CLI v2 credentials (`aws lo
 # 2. Launch 3 bare-metal UEFI instances across 3 AZs with private S3 bucket and least-privilege IAM role
 ./scripts/aws-cluster-up.sh
 
-# 3. Clean teardown (add --all to also delete S3 bucket, IAM role/profile, AMI, and snapshot)
+# 3. Open the local Flink-style Web UI against the live AWS cluster (auto-discovers EC2 nodes and S3 bucket)
+./scripts/aws-observer.sh
+
+# 4. Clean teardown (add --all to also delete S3 bucket, IAM role/profile, AMI, and snapshot)
 ./scripts/aws-cluster-down.sh --all
 ```
 

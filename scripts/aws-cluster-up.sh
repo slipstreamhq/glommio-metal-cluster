@@ -310,23 +310,13 @@ for idx in 0 1 2; do
 done
 echo ""
 if [[ "$PUBLIC_ACCESS" == "1" ]]; then
-    OBSERVER_SEEDS="http://${PUB_IPS[0]}:${ADMIN_PORT},http://${PUB_IPS[1]}:${ADMIN_PORT},http://${PUB_IPS[2]}:${ADMIN_PORT}"
-    echo "    Launch the Flink-style observer Web UI directly from this workstation (SG restricted to ${ALLOW_CIDR}):"
+    echo "    Launch the Flink-style observer Web UI (SG restricted to ${ALLOW_CIDR}):"
+    echo "      ./scripts/aws-observer.sh"
+    echo ""
+    echo "    Health check: curl -fsS http://${PUB_IPS[0]}:${ADMIN_PORT}${ADMIN_PREFIX}/health"
 else
-    OBSERVER_SEEDS="http://${PRIV_IPS[0]}:${ADMIN_PORT},http://${PRIV_IPS[1]}:${ADMIN_PORT},http://${PRIV_IPS[2]}:${ADMIN_PORT}"
     echo "    Launch the Flink-style observer Web UI from inside the VPC / VPN / bastion:"
-fi
-echo "      cargo run --release -p glommio-cluster-observer -- \\"
-echo "        --seeds ${OBSERVER_SEEDS} \\"
-echo "        --admin-prefix ${ADMIN_PREFIX} \\"
-echo "        --s3-endpoint https://s3.${REGION}.amazonaws.com \\"
-echo "        --s3-bucket ${BUCKET_NAME} \\"
-echo "        --s3-region ${REGION} \\"
-echo "        --aws-region ${REGION} \\"
-echo "        --aws-cluster-tag ${CLUSTER_NAME}"
-echo ""
-if [[ "$PUBLIC_ACCESS" == "1" ]]; then
-    echo "    Health check: curl -fsS http://${PUB_IPS[0]}:8080/health"
+    echo "      ./scripts/aws-observer.sh --private"
 fi
 echo "    Console log : aws ec2 get-console-output --region $REGION --instance-id ${INSTANCE_IDS[0]} --latest --output text"
 echo "    Teardown    : ./scripts/aws-cluster-down.sh --all"
