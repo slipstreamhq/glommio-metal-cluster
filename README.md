@@ -9,10 +9,10 @@ Boots identically under local rootless QEMU/KVM (`unshare -r -n`, zero `sudo`) a
 | Crate | Target | Role |
 |---|---|---|
 | `crates/cluster-inspect` (`glommio-cluster-inspect`) | `#![no_std]` + `alloc`, `#![forbid(unsafe_code)]` | Runtime-agnostic JSON inspection schema, Prometheus exposition formatter, and collision-free `AdminConfig` (`DedicatedPort`, `SharedPort`, or `Disabled` with configurable path prefix). Re-usable by non-metal Linux `glommio-actors` and `actors-tokio` clusters. |
-| `crates/cluster-core` (`glommio-metal-cluster-core`) | `#![no_std]` + `alloc`, `#![forbid(unsafe_code)]` | Pure sans-IO generic `ClusterEngine<P: PartitionState = KvPartition>` wiring `swim-gossip`, `raft-fsm`, `tablet-topology`, `journal-core`, and S3 checkpoint/hydration orchestration. Defines the actor-agnostic `MetalApp` trait, built-in `KvApp`, and zero-dependency in-memory `SimAppCluster<A>` test harness. |
+| `crates/cluster-core` (`glommio-metal-cluster-core`) | `#![no_std]` + `alloc`, `#![forbid(unsafe_code)]` | Pure sans-IO generic `ClusterEngine<P: PartitionState = KvPartition>` and per-core `LocalShardEngine<P>` wiring `swim-gossip`, `raft-fsm`, `tablet-topology`, `journal-core`, and multi-shard S3 checkpoint/hydration orchestration. Defines the actor-agnostic `MetalApp` trait, built-in `KvApp`, and zero-dependency in-memory `SimAppCluster<A>` test harness. |
 | `crates/ticker-app` (`glommio-metal-ticker-app`) | `#![no_std]` + `alloc`, `#![forbid(unsafe_code)]` | Example clustered Top-10 stock ticker `MetalApp` (`TickerPartition` + embedded live HTML UI + `/api/quote/<SYM>` + `POST /api/trade/<SYM>`) demonstrating config-only standalone-to-3-AZ clustering with zero UEFI, PCIe, or actor-framework boilerplate. |
 | `crates/observer` (`glommio-cluster-observer`) | Host `std` binary (`#![forbid(unsafe_code)]`) | Flink-inspired live SSE Web UI (`GET /`, `/api/state`, `/api/stream`) polling each node's configured admin endpoint, visualizing live partition ownership and migrations, inspecting S3 bucket objects and PUT/GET transfer feeds, and optionally polling AWS EC2 instance states. |
-| `crates/metal-node` (`glommio-metal-node`) | `x86_64-unknown-uefi`, `aarch64-unknown-uefi` (`#![no_std]`) | Reusable Layer 4 bare-metal UEFI node SDK (`run_uefi_app::<A>` + `metal_node_main!`) encapsulating W^X SMP, `ShardAlloc`, ENA/VirtIO-Net, NVMe CRC32C WAL, `i6300esb` watchdog, fast ACPI S5 / PSCI graceful shutdown, IMDSv2, WebPKI TLS 1.3 S3 workers, `MetalUdpArpGuard`, transparent cross-node HTTP forwarding, and isolated `:9644` Admin HTTP. Ships two thin UEFI binaries: `glommio-metal-cluster-node` (7 lines, `KvApp`) and `glommio-metal-ticker-node` (11 lines, `TickerApp`). |
+| `crates/metal-node` (`glommio-metal-node`) | `x86_64-unknown-uefi`, `aarch64-unknown-uefi` (`#![no_std]`) | Reusable Layer 4 bare-metal UEFI node SDK (`run_uefi_app::<A>` + `metal_node_main!`) encapsulating W^X SMP, `ShardAlloc`, `IoTopologyPolicy::Auto` multi-queue ENA/VirtIO-Net RSS with Layer 3 cross-core control-plane steering, disjoint per-core NVMe CRC32C WAL slices, `i6300esb` watchdog, fast ACPI S5 / PSCI graceful shutdown, IMDSv2, WebPKI TLS 1.3 S3 workers, `MetalUdpArpGuard`, transparent intra-node + cross-node HTTP forwarding, and isolated `:9644` Admin HTTP on all cores. Ships two thin UEFI binaries: `glommio-metal-cluster-node` (7 lines, `KvApp`) and `glommio-metal-ticker-node` (11 lines, `TickerApp`). |
 
 ## Layer 4 App SDK (`MetalApp` + `metal_node_main!`)
 
@@ -26,7 +26,8 @@ glommio_metal_node::metal_node_main!(my_app::MyApp);
 ```
 
 - **Config-only clustering:** Booting with no `seeds` / `user_data` runs as a standalone 1-node leader automatically; providing IMDSv2 `user_data` (via local QEMU or OpenTofu on AWS) forms a 3-AZ Raft + SWIM + S3 cluster with zero code changes.
-- **Transparent cross-node HTTP forwarding:** Any `:8080` request landing on a non-owner node (for example behind an AWS ALB) is asynchronously proxied over the private VPC to the owning node via generation-checked `HttpDeferredToken` responses (`x-glommio-forwarded` prevents loops; send `x-glommio-no-forward: 1` for raw `409 Conflict` hints).
+- **Multi-core hardware RSS & disjoint NVMe WAL (`IoTopologyPolicy::Auto`):** Automatically scales across `Q = min(online_cores, nic_queues)` cores (`mq-per-core`) on multi-queue ENA/VirtIO-Net hardware while falling back cleanly to `sq-shared-bsp` on single-queue VMs. Each core owns its NIC queue, MSI-X vector, `:8080` App HTTP + `:9644` cached Admin HTTP servers, `LocalShardEngine<P>` (`tablet_id % Q == core`), and disjoint NVMe WAL queue/slice, while Layer 3 `RssSteerConfig` steers DHCPv4, Core 0 outbound client replies (IMDSv2/S3/VPC proxy), and SWIM/Raft UDP losslessly to Core 0.
+- **Transparent intra-node & cross-node HTTP forwarding:** Any `:8080` request landing on a sibling local core (`ForwardLocalCore`) is handed off lock-free via Dekker-IPI channels; any request landing on a non-owner node (for example behind an AWS ALB) is asynchronously proxied over the private VPC to the owning node via generation-checked `HttpDeferredToken` responses (`x-glommio-forwarded` prevents loops; send `x-glommio-no-forward: 1` for raw `409 Conflict` hints).
 - **Fast graceful ACPI / PSCI shutdown:** Polls ACPI `PM1_STS.PWRBTN_STS` (with `SMI_CMD` ACPI-mode handoff + `PM1_EN.PWRBTN_EN` arming) on `x86_64` and invokes ACPI S5 / ARM64 PSCI `SYSTEM_OFF` after disarming the watchdog and draining in-flight S3/HTTP work (~250 ms in QEMU, ~15 s on AWS EC2 stop/terminate).
 
 ## Configurable Admin Endpoint (Zero Path Collisions)
@@ -46,7 +47,15 @@ Requires `qemu-system-x86_64`, OVMF UEFI firmware, Rust with the `x86_64-unknown
 Boots 3 real UEFI bare-metal VMs with DHCPv4, local EC2 IMDSv2, local S3, and per-VM PCIe NVMe WAL disks, verifies transparent cross-node HTTP forwarding (all 16 KV PUTs sent to `node-1` served across owners `[1, 2, 3]`), checkpoints snapshots to S3, kills `node-2` with `SIGKILL` to prove SWIM quarantine + Raft failover + zero-loss S3 hydration, boots cold `node-4` as a learner to prove Raft `InstallSnapshot` + voter promotion + symmetric two-phase S3 drain rebalancing, and sends QMP `system_powerdown` to prove sub-second ACPI S5 graceful power-off:
 
 ```bash
+# Single-queue regression mode (sq-shared-bsp):
 ./scripts/run-qemu-cluster.sh --smoke
+
+# Multi-queue VirtIO-Net RSS + per-core NVMe WAL mode (mq-per-core, 2 or 4 vCPUs):
+./scripts/run-qemu-cluster.sh --smoke --mq
+./scripts/run-qemu-cluster.sh --smoke --mq --smp 4
+
+# Clustered Top-10 Stock Ticker in multi-queue RSS mode:
+./scripts/run-qemu-cluster.sh --smoke --mq --bin glommio-metal-ticker-node
 ```
 
 ### 2. Interactive Live Flink-Style Dashboard

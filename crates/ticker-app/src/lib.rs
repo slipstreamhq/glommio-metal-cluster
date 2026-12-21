@@ -240,6 +240,13 @@ impl MetalApp for TickerApp {
                     owner_node,
                     owner_http_addr,
                 } => ctx.forward_or_conflict(req, tablet_id, epoch, owner_node, owner_http_addr),
+                KeyRoute::OtherCore {
+                    target_core,
+                    tablet_id,
+                } => AppOutcome::ForwardLocalCore {
+                    target_core,
+                    tablet_id,
+                },
                 KeyRoute::Hydrating { .. } => {
                     AppOutcome::Respond(AppResponse::service_unavailable("hydrating"))
                 }
@@ -287,6 +294,13 @@ impl MetalApp for TickerApp {
                     owner_node,
                     owner_http_addr,
                 } => ctx.forward_or_conflict(req, tablet_id, epoch, owner_node, owner_http_addr),
+                KeyRoute::OtherCore {
+                    target_core,
+                    tablet_id,
+                } => AppOutcome::ForwardLocalCore {
+                    target_core,
+                    tablet_id,
+                },
                 KeyRoute::Hydrating { .. } => {
                     AppOutcome::Respond(AppResponse::service_unavailable("hydrating"))
                 }

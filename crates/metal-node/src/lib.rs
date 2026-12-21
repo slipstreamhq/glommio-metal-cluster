@@ -2,10 +2,11 @@
 //! (`glommio-metal-node`).
 //!
 //! Encapsulates 100% of bare-metal UEFI bootstrap, `ShardAlloc`, W^X SMP,
-//! PCIe ECAM / legacy Type-1 fallback, AWS ENA / VirtIO-Net, NVMe CRC32C WAL,
-//! hardware watchdog, ACPI S5 / PSCI graceful shutdown, DHCPv4, EC2 IMDSv2,
-//! WebPKI TLS 1.3 S3 checkpoint/hydration workers, `MetalUdpArpGuard`, SWIM,
-//! Raft, transparent cross-node HTTP forwarding, and isolated Admin HTTP
+//! PCIe ECAM / legacy Type-1 fallback, AWS ENA / VirtIO-Net multi-queue RSS
+//! (`IoTopologyPolicy::Auto`), per-core NVMe CRC32C WAL slices, hardware
+//! watchdog, ACPI S5 / PSCI graceful shutdown, DHCPv4, EC2 IMDSv2, WebPKI
+//! TLS 1.3 S3 checkpoint/hydration workers, `MetalUdpArpGuard`, SWIM, Raft,
+//! lock-free intra-node + cross-node HTTP forwarding, and isolated Admin HTTP
 //! (`:9644/_glommio/*`).
 //!
 //! Application crates stay 100% safe (`#![forbid(unsafe_code)]`), make zero
@@ -23,9 +24,12 @@
 
 extern crate alloc;
 
+mod rss;
+mod wal;
+
 use alloc::{collections::BTreeMap, format, rc::Rc, string::String, sync::Arc, vec, vec::Vec};
 use core::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     fmt::Write as _,
     net::{Ipv4Addr, SocketAddr, SocketAddrV4},
     panic::PanicInfo,
@@ -33,24 +37,25 @@ use core::{
     time::Duration,
 };
 
-use glommio_cluster_inspect::{AdminMode, NvmeInspect};
+use glommio_cluster_inspect::{AdminMode, AdminRoute, NvmeInspect};
 pub use glommio_metal_cluster_core::{
     AppContext, AppOutcome, AppRequest, AppResponse, ClusterAction, ClusterBootConfig,
-    ClusterEngine, KeyRoute, KvApp, KvPartition, MetalApp, NodeRuntimeInfo, PartitionHandle,
-    PartitionState, SimAppCluster,
+    ClusterEngine, KeyRoute, KvApp, KvPartition, LocalShardEngine, MetalApp, NodeRuntimeInfo,
+    PartitionHandle, PartitionState, ShardEffect, ShardTopologySnapshot, SimAppCluster,
 };
 #[cfg(target_arch = "x86_64")]
 use glommio_metal_drivers::PciIoPortAccess;
+pub use glommio_metal_drivers::IoTopologyPolicy;
 use glommio_metal_drivers::{
-    EcamRegion, IoTopologyPolicy, MetalBlockDevice, MetalDevices, PciBusAccess, ProbeConfig,
+    DEFAULT_NVME_DMA_PAGES, EcamRegion, MetalBlockDevice, MetalDevices, PciBusAccess, ProbeConfig,
     collect_pci_mmio_ranges, install_nvme_crash_hook, read_crash_sector, update_crash_uptime_ms,
 };
 pub use glommio_metal_hal::uefi_abi::{Handle, Status, SystemTable};
 use glommio_metal_net::{
-    ConnTimeoutConfig, HttpDeferredToken, HttpServerConfig, IpChange, MetalAwsTokenRefresher,
-    MetalHttpClient, MetalHttpClientConfig, MetalHttpRequest, MetalHttpWsServer, MetalNetPool,
-    MetalNetStack, MetalUdpArpGuard, MetalUdpSocket, MetalWallClock, NetStackConfig,
-    aws_credentials_to_s3_provider, build_tls13_client_config_webpki,
+    ConnTimeoutConfig, HttpServerConfig, IpChange, MetalAwsTokenRefresher, MetalHttpClient,
+    MetalHttpClientConfig, MetalHttpRequest, MetalHttpWsServer, MetalNetPool, MetalNetStack,
+    MetalNetWorkerSpec, MetalUdpArpGuard, MetalUdpSocket, MetalWallClock, NetStackConfig,
+    RssSteerConfig, aws_credentials_to_s3_provider, build_tls13_client_config_webpki,
     calibrate_clock_from_response_date,
     cloud_auth_core::{
         AwsAuthConfig, AwsCredentials, AwsCredentialsBackend, AwsCredentialsClient,
@@ -70,19 +75,17 @@ use glommio_metal_runtime::{
     },
     device_irq_vector, metal_unbounded_channel, now, sleep, spawn_local, yield_now,
 };
-use journal_core::{
-    DEFAULT_MAX_FRAME_BYTES, WAL_SEGMENT_HEADER_LEN, WalRecordKind, decode_segment_header,
-    decode_single_frame, encode_event_frame, encode_segment_header,
+
+use crate::{
+    rss::{
+        AdminResponses, Core0Cmd, ForwardDone, ForwardJob, RssCoreStats, ShardMsg,
+        SharedAdminCache, wait_net_or_channels,
+    },
+    wal::ClusterWalStore,
 };
 
 /// Initial fallback UTC Unix timestamp before IMDSv2 HTTP `Date` calibration.
 const FALLBACK_UNIX_SECS: u64 = 1_766_000_000;
-
-/// Number of leading 4 KiB NVMe pages reserved for double-buffered Raft state.
-const RAFT_STATE_PAGES: u64 = 2;
-
-/// Maximum tablet WAL pages scanned on cold boot.
-const TABLET_WAL_SCAN_MAX_PAGES: u64 = 256;
 
 /// Configuration knobs for [`run_uefi_app`].
 #[derive(Clone, Copy, Debug)]
@@ -93,6 +96,10 @@ pub struct MetalNodeConfig {
     pub watchdog_secs: u32,
     /// Number of IMDSv2 token acquisition retries on boot (default `4`).
     pub imds_retries: u32,
+    /// Hardware NIC/NVMe I/O topology policy (defaults to [`IoTopologyPolicy::Auto`],
+    /// selecting 1-to-1 per-core RSS queues when hardware exposes `>= 2` NIC queues
+    /// and falling back cleanly to `sq-shared-bsp` on single-queue NICs).
+    pub io_policy: IoTopologyPolicy,
 }
 
 impl Default for MetalNodeConfig {
@@ -101,6 +108,7 @@ impl Default for MetalNodeConfig {
             log_tag: "metal-cluster",
             watchdog_secs: 20,
             imds_retries: 4,
+            io_policy: IoTopologyPolicy::Auto,
         }
     }
 }
@@ -161,212 +169,6 @@ pub unsafe fn handle_panic(info: &PanicInfo<'_>, tag: &str) -> ! {
     }
 }
 
-/// Persistent CRC32C NVMe / VirtIO-Blk WAL backing durable Raft metadata
-/// (double-buffered pages `0..2`) and local tablet mutations (`2..limit`).
-struct ClusterWalStore {
-    disk: Option<MetalBlockDevice>,
-    label: String,
-    raft_seq: u64,
-    next_tablet_page: u64,
-    writes_total: u64,
-    bytes_written: u64,
-    recovered_frames: u64,
-    last_fua_us: u64,
-    max_fua_us: u64,
-}
-
-impl ClusterWalStore {
-    #[inline]
-    fn wal_page_limit(dev: &MetalBlockDevice) -> u64 {
-        let total = dev.page_count();
-        if total >= 2 { total - 1 } else { total }
-    }
-
-    fn open_and_recover(mut disk: Option<MetalBlockDevice>) -> (Self, Option<Vec<u8>>) {
-        let label = match &disk {
-            Some(d) => String::from(d.label()),
-            None => String::from("in-memory (no NVMe WAL disk)"),
-        };
-        let mut best_raft_seq = 0u64;
-        let mut best_raft_bytes: Option<Vec<u8>> = None;
-        let mut recovered_frames = 0u64;
-        let mut next_tablet_page = RAFT_STATE_PAGES;
-
-        if let Some(dev) = &mut disk {
-            let limit = Self::wal_page_limit(dev);
-            let mut page_buf = [0u8; 4096];
-
-            for page_idx in 0..RAFT_STATE_PAGES.min(limit) {
-                if dev.read_page(page_idx, &mut page_buf).is_err() {
-                    continue;
-                }
-                if decode_segment_header(&page_buf).is_err() {
-                    continue;
-                }
-                if let Ok(frame) = decode_single_frame(
-                    &page_buf[WAL_SEGMENT_HEADER_LEN..],
-                    WAL_SEGMENT_HEADER_LEN,
-                    DEFAULT_MAX_FRAME_BYTES,
-                ) && frame.kind == WalRecordKind::Event
-                    && frame.persistence_id == "raft-state"
-                    && frame.seq_nr >= best_raft_seq
-                {
-                    best_raft_seq = frame.seq_nr;
-                    best_raft_bytes = Some(frame.payload.to_vec());
-                    recovered_frames += 1;
-                }
-            }
-
-            let scan_end = limit.min(RAFT_STATE_PAGES + TABLET_WAL_SCAN_MAX_PAGES);
-            let mut highest_tablet_seq = 0u64;
-            let mut highest_tablet_page = RAFT_STATE_PAGES;
-            for page_idx in RAFT_STATE_PAGES..scan_end {
-                if dev.read_page(page_idx, &mut page_buf).is_err() {
-                    break;
-                }
-                if decode_segment_header(&page_buf).is_err() {
-                    break;
-                }
-                if let Ok(frame) = decode_single_frame(
-                    &page_buf[WAL_SEGMENT_HEADER_LEN..],
-                    WAL_SEGMENT_HEADER_LEN,
-                    DEFAULT_MAX_FRAME_BYTES,
-                ) && frame.kind == WalRecordKind::Event
-                    && frame.persistence_id == "tablet-wal"
-                {
-                    recovered_frames += 1;
-                    if frame.seq_nr >= highest_tablet_seq {
-                        highest_tablet_seq = frame.seq_nr;
-                        highest_tablet_page = page_idx;
-                    }
-                }
-            }
-            if highest_tablet_seq > 0 && limit > RAFT_STATE_PAGES {
-                let usable = limit - RAFT_STATE_PAGES;
-                next_tablet_page =
-                    RAFT_STATE_PAGES + ((highest_tablet_page - RAFT_STATE_PAGES + 1) % usable);
-            }
-        }
-
-        (
-            Self {
-                disk,
-                label,
-                raft_seq: best_raft_seq,
-                next_tablet_page,
-                writes_total: 0,
-                bytes_written: 0,
-                recovered_frames,
-                last_fua_us: 0,
-                max_fua_us: 0,
-            },
-            best_raft_bytes,
-        )
-    }
-
-    fn persist_raft_state(&mut self, bytes: &[u8], now_ns: u64) -> bool {
-        let Some(dev) = &mut self.disk else {
-            return false;
-        };
-        let limit = Self::wal_page_limit(dev);
-        if limit < RAFT_STATE_PAGES {
-            return false;
-        }
-        let seq = self.raft_seq.saturating_add(1);
-        let page_idx = seq % RAFT_STATE_PAGES;
-        let mut frame = Vec::with_capacity(bytes.len() + 96);
-        frame.extend_from_slice(&encode_segment_header());
-        if encode_event_frame(
-            "raft-state",
-            seq,
-            now_ns,
-            bytes,
-            DEFAULT_MAX_FRAME_BYTES,
-            &mut frame,
-        )
-        .is_err()
-        {
-            return false;
-        }
-        if frame.len() > 4096 {
-            return false;
-        }
-        let t0 = now().as_nanos();
-        if dev.write_page_and_flush(page_idx, &frame).is_ok() {
-            let dt_us = now().as_nanos().saturating_sub(t0) / 1_000;
-            self.raft_seq = seq;
-            self.writes_total = self.writes_total.saturating_add(1);
-            self.bytes_written = self.bytes_written.saturating_add(frame.len() as u64);
-            self.last_fua_us = dt_us;
-            self.max_fua_us = self.max_fua_us.max(dt_us);
-            true
-        } else {
-            false
-        }
-    }
-
-    fn persist_tablet_wal(
-        &mut self,
-        tablet_id: u32,
-        lsn: u64,
-        payload: &[u8],
-        now_ns: u64,
-    ) -> bool {
-        let Some(dev) = &mut self.disk else {
-            return false;
-        };
-        let limit = Self::wal_page_limit(dev);
-        if limit <= RAFT_STATE_PAGES {
-            return false;
-        }
-        let mut body = Vec::with_capacity(4 + payload.len());
-        body.extend_from_slice(&tablet_id.to_le_bytes());
-        body.extend_from_slice(payload);
-
-        let mut frame = Vec::with_capacity(body.len() + 96);
-        frame.extend_from_slice(&encode_segment_header());
-        if encode_event_frame(
-            "tablet-wal",
-            lsn,
-            now_ns,
-            &body,
-            DEFAULT_MAX_FRAME_BYTES,
-            &mut frame,
-        )
-        .is_err()
-        {
-            return false;
-        }
-        if frame.len() > 4096 {
-            return false;
-        }
-        let usable = limit - RAFT_STATE_PAGES;
-        let page_idx = self.next_tablet_page;
-        let t0 = now().as_nanos();
-        if dev.write_page_and_flush(page_idx, &frame).is_ok() {
-            let dt_us = now().as_nanos().saturating_sub(t0) / 1_000;
-            self.writes_total = self.writes_total.saturating_add(1);
-            self.bytes_written = self.bytes_written.saturating_add(frame.len() as u64);
-            self.last_fua_us = dt_us;
-            self.max_fua_us = self.max_fua_us.max(dt_us);
-            self.next_tablet_page = RAFT_STATE_PAGES + ((page_idx - RAFT_STATE_PAGES + 1) % usable);
-            true
-        } else {
-            false
-        }
-    }
-
-    fn inspect(&self) -> NvmeInspect {
-        NvmeInspect {
-            enabled: self.disk.is_some(),
-            wal_frames: self.writes_total.saturating_add(self.recovered_frames),
-            wal_bytes: self.bytes_written,
-            last_fua_us: self.last_fua_us,
-            max_fua_us: self.max_fua_us,
-        }
-    }
-}
-
 enum S3Job {
     Put {
         tablet_id: u32,
@@ -403,33 +205,559 @@ enum S3Done {
     },
 }
 
-enum ForwardJob {
-    Proxy {
-        token: HttpDeferredToken,
-        owner_addr: SocketAddr,
-        method: String,
-        raw_path: String,
-        body: Vec<u8>,
-    },
-    Stop,
-}
-
-struct ForwardDone {
-    token: HttpDeferredToken,
-    status: &'static str,
-    content_type: &'static str,
-    body: Vec<u8>,
-}
-
 struct ClusterShared {
-    ap_stop_rxs: Vec<MetalTakeCell<MetalReceiver<()>>>,
+    log_tag: &'static str,
+    local_shards: usize,
+    total_wal_slices: usize,
+    ap_net_workers: Vec<MetalTakeCell<MetalNetWorkerSpec>>,
+    ap_wal_devs: Vec<MetalTakeCell<MetalBlockDevice>>,
+    ap_shard_rxs: Vec<MetalTakeCell<MetalReceiver<ShardMsg>>>,
+    ap_done_rxs: Vec<MetalTakeCell<MetalReceiver<ForwardDone>>>,
+    ap_idle_stop_rxs: Vec<MetalTakeCell<MetalReceiver<()>>>,
+    shard_txs: Vec<MetalSender<ShardMsg>>,
+    reply_txs: Vec<MetalSender<ForwardDone>>,
+    core0_cmd_tx: MetalSender<Core0Cmd>,
+    core_stats: Vec<RssCoreStats>,
+    admin_cache: SharedAdminCache,
     shutdown_requested: AtomicBool,
 }
 
-async fn ap_idle_main(ctx: ShardContext, shared: Arc<ClusterShared>) {
-    let ap_slot = ctx.shard_index().saturating_sub(1);
-    if let Some(mut rx) = shared.ap_stop_rxs.get(ap_slot).and_then(|c| c.take()) {
-        let _ = rx.recv().await;
+async fn ap_entry_main<A: MetalApp>(ctx: ShardContext, shared: Arc<ClusterShared>) {
+    let shard_id = ctx.shard_index();
+    let ap_slot = shard_id.saturating_sub(1);
+
+    let Some(net_spec) = shared.ap_net_workers.get(ap_slot).and_then(|c| c.take()) else {
+        // Single-queue NIC or core index >= net_queue_count: stay parked until shutdown.
+        if let Some(mut stop_rx) = shared.ap_idle_stop_rxs.get(ap_slot).and_then(|c| c.take()) {
+            let _ = stop_rx.recv().await;
+        }
+        return;
+    };
+
+    let mut shard_rx = shared.ap_shard_rxs[ap_slot]
+        .take()
+        .expect("exclusive AP shard_rx");
+    let mut done_rx = shared.ap_done_rxs[ap_slot]
+        .take()
+        .expect("exclusive AP done_rx");
+    let wal_dev = shared.ap_wal_devs.get(ap_slot).and_then(|c| c.take());
+    let mut wal = ClusterWalStore::open_worker_slice(wal_dev, shard_id, shared.total_wal_slices);
+    let mut stack = net_spec.into_stack();
+
+    let mut staged_msg: Option<ShardMsg> = None;
+    let mut staged_done: Option<ForwardDone> = None;
+
+    // Phase A: Immediately poll this core's hardware RSS NIC queue so any DHCPv4,
+    // IMDSv2, S3, or SWIM/Raft frames hashed onto this queue are steered to Core 0
+    // while Core 0 completes DHCPv4 + IMDSv2 bootstrap.
+    let (cfg, initial_topo) = loop {
+        let polled = stack.poll_ingress();
+        let (_, flush_changed) = stack.flush_egress();
+        let mut init_payload: Option<(ClusterBootConfig, Arc<ShardTopologySnapshot>)> = None;
+        let mut stop = false;
+        while let Some(msg) = staged_msg.take().or_else(|| shard_rx.try_recv().ok()) {
+            match msg {
+                ShardMsg::Init { cfg, initial_topo } => {
+                    init_payload = Some((cfg, initial_topo));
+                    break;
+                }
+                ShardMsg::Stop => {
+                    stop = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        if stop {
+            publish_core_stats(&shared, shard_id, &stack, &wal, 0, 0, 0);
+            return;
+        }
+        if let Some(pair) = init_payload {
+            break pair;
+        }
+        if stack.has_rx_pending() || polled.socket_changed || flush_changed || !shard_rx.is_empty()
+        {
+            yield_now().await;
+        } else {
+            wait_net_or_channels::<ShardMsg, ForwardDone, ()>(
+                &mut stack,
+                Duration::from_millis(5),
+                &mut shard_rx,
+                &mut staged_msg,
+                &mut done_rx,
+                &mut staged_done,
+                None,
+            )
+            .await;
+        }
+    };
+
+    // Phase B: Materialize per-core LocalShardEngine<A::Partition>, A::default(),
+    // App HTTP (:8080) listener, and cached read-only Admin HTTP (:9644) listener.
+    let mut app = A::default();
+    let mut shard: LocalShardEngine<A::Partition> =
+        LocalShardEngine::new(shard_id, shared.local_shards, (*initial_topo).clone());
+    let timeouts = ConnTimeoutConfig {
+        tls_handshake_ms: 3_000,
+        http_header_ms: 2_500,
+        write_stall_ms: 5_000,
+        ws_idle_ms: 30_000,
+    };
+    let mut app_server = MetalHttpWsServer::new(
+        stack.sockets_mut(),
+        None,
+        HttpServerConfig {
+            http_port: cfg.app_port,
+            tls_port: 0,
+            http_slots: 16,
+            tls_slots: 0,
+            tcp_rx_buf_bytes: 32_768,
+            tcp_tx_buf_bytes: 65_536,
+            max_req_bytes: 16_384,
+            timeouts,
+            ..HttpServerConfig::default()
+        },
+    );
+    let mut admin_server = match cfg.admin.mode {
+        AdminMode::DedicatedPort { port } => Some(MetalHttpWsServer::new(
+            stack.sockets_mut(),
+            None,
+            HttpServerConfig {
+                http_port: port,
+                tls_port: 0,
+                http_slots: 8,
+                tls_slots: 0,
+                tcp_rx_buf_bytes: 16_384,
+                tcp_tx_buf_bytes: 65_536,
+                max_req_bytes: 8_192,
+                timeouts,
+                ..HttpServerConfig::default()
+            },
+        )),
+        AdminMode::SharedPort | AdminMode::Disabled => None,
+    };
+
+    let mut app_requests: u64 = 0;
+    let mut forwarded_local: u64 = 0;
+    let mut forwarded_remote: u64 = 0;
+    let mut logged_first_req = false;
+    let mut last_tick_ms: u64 = 0;
+    let mut last_stats_ms: u64 = 0;
+    let mut pending_effects: Vec<ShardEffect> = Vec::with_capacity(32);
+    let mut meta_coalesce: BTreeMap<u32, (u64, bool, u64)> = BTreeMap::new();
+
+    loop {
+        let rx_before = stack.rx_packets();
+        let polled = stack.poll_ingress();
+        let rx_delta = stack.rx_packets().saturating_sub(rx_before);
+        let uptime_ms = polled.uptime_ms;
+        let now_ns = now().as_nanos();
+
+        // 1. Complete deferred HTTP responses returned from sibling cores or Core 0's VPC forwarder.
+        let mut had_work = false;
+        while let Some(done) = staged_done.take().or_else(|| done_rx.try_recv().ok()) {
+            had_work = true;
+            let _ = app_server.complete_deferred(
+                done.token,
+                done.status,
+                done.content_type,
+                &done.body,
+            );
+        }
+
+        // 2. Drain cross-core shard messages (topology updates, snapshots, intra-node forwards, stop).
+        let mut stop = false;
+        pending_effects.clear();
+        while let Some(msg) = staged_msg.take().or_else(|| shard_rx.try_recv().ok()) {
+            had_work = true;
+            match msg {
+                ShardMsg::Init { initial_topo, .. } => {
+                    shard.update_topology((*initial_topo).clone());
+                }
+                ShardMsg::UpdateTopology(topo) => {
+                    shard.update_topology((*topo).clone());
+                }
+                ShardMsg::HttpForward {
+                    reply_core,
+                    token,
+                    method,
+                    path,
+                    raw_path,
+                    body,
+                    forwarded,
+                    no_forward,
+                } => {
+                    let app_req = AppRequest {
+                        method: &method,
+                        path: &path,
+                        raw_path: &raw_path,
+                        body: &body,
+                        forwarded,
+                        no_forward,
+                    };
+                    let (outcome, effs) = shard.dispatch_http(&mut app, &app_req, now().as_nanos());
+                    pending_effects.extend(effs);
+                    match outcome {
+                        AppOutcome::Respond(resp) => {
+                            if let Some(rtx) = shared.reply_txs.get(reply_core) {
+                                let _ = rtx.try_send(ForwardDone {
+                                    token,
+                                    status: resp.status,
+                                    content_type: resp.content_type,
+                                    body: resp.body,
+                                });
+                            }
+                        }
+                        AppOutcome::Forward { owner_http_addr, .. } => {
+                            forwarded_remote = forwarded_remote.saturating_add(1);
+                            let _ = shared.core0_cmd_tx.try_send(Core0Cmd::RemoteForward {
+                                reply_core,
+                                token,
+                                owner_addr: owner_http_addr,
+                                method,
+                                raw_path,
+                                body,
+                            });
+                        }
+                        AppOutcome::ForwardLocalCore { .. } => {
+                            if let Some(rtx) = shared.reply_txs.get(reply_core) {
+                                let _ = rtx.try_send(ForwardDone {
+                                    token,
+                                    status: "503 Service Unavailable",
+                                    content_type: "application/json",
+                                    body: b"{\"error\":\"shard_routing_changed\"}\n".to_vec(),
+                                });
+                            }
+                        }
+                    }
+                }
+                ShardMsg::RequestSnapshot {
+                    tablet_id,
+                    epoch,
+                    for_drain_epoch,
+                } => {
+                    if for_drain_epoch.is_some() {
+                        shard.mark_tablet_draining(tablet_id);
+                    }
+                    let (lsn, bytes) = shard.encode_tablet_snapshot(tablet_id);
+                    let _ = shared.core0_cmd_tx.try_send(Core0Cmd::SnapshotReady {
+                        tablet_id,
+                        epoch,
+                        lsn,
+                        bytes,
+                        for_drain_epoch,
+                    });
+                }
+                ShardMsg::InstallSnapshot {
+                    tablet_id,
+                    raw_snapshot,
+                    s3_key,
+                    s3_etag,
+                } => {
+                    if let Ok((lsn, items)) = shard.install_tablet_snapshot(
+                        tablet_id,
+                        raw_snapshot.as_deref(),
+                        s3_key,
+                        s3_etag,
+                        now_ns,
+                    ) {
+                        let _ = shared.core0_cmd_tx.try_send(Core0Cmd::TabletMeta {
+                            tablet_id,
+                            lsn,
+                            dirty: false,
+                            item_count: items,
+                        });
+                    }
+                }
+                ShardMsg::MarkCheckpointed {
+                    tablet_id,
+                    lsn,
+                    s3_key,
+                    s3_etag,
+                } => {
+                    shard.mark_checkpointed(tablet_id, lsn, s3_key, s3_etag, now_ns);
+                }
+                ShardMsg::DropTablet { tablet_id } => {
+                    shard.drop_tablet(tablet_id);
+                }
+                ShardMsg::Stop => {
+                    stop = true;
+                    break;
+                }
+            }
+        }
+        if stop {
+            break;
+        }
+
+        // 3. Periodic MetalApp::on_tick (~50 Hz) over tablets owned by this core.
+        if uptime_ms.saturating_sub(last_tick_ms) >= 20 {
+            last_tick_ms = uptime_ms;
+            pending_effects.extend(shard.dispatch_app_tick(&mut app, uptime_ms, now().as_nanos()));
+        }
+
+        // 4. Poll local App HTTP (:8080) and cached Admin HTTP (:9644) on this core's NIC queue.
+        let scan_listeners = rx_delta > 0;
+        let admin_cache = &shared.admin_cache;
+        let app_outcome = app_server.poll(
+            stack.sockets_mut(),
+            uptime_ms,
+            scan_listeners,
+            |req, responder| {
+                app_requests = app_requests.saturating_add(1);
+                if !logged_first_req {
+                    logged_first_req = true;
+                    let mut s = MetalSerial::new();
+                    let _ = writeln!(
+                        s,
+                        "[{}] RSS core-{shard_id} serving live HTTP ({} {}, wal={})",
+                        shared.log_tag, req.method, req.path, wal.label
+                    );
+                }
+                #[cfg(feature = "qemu-exit")]
+                if req.path == "/shutdown" {
+                    shared.shutdown_requested.store(true, Ordering::Release);
+                    let _ = shared.core0_cmd_tx.try_send(Core0Cmd::ShutdownRequested);
+                    responder.respond(
+                        "200 OK",
+                        "application/json",
+                        b"{\"shutting_down\":true}\n",
+                        false,
+                    );
+                    return;
+                }
+                if matches!(cfg.admin.mode, AdminMode::SharedPort)
+                    && let Some(route) = cfg.admin.match_route(req.path)
+                {
+                    let cached = admin_cache.load();
+                    respond_cached_admin(route, &cached, responder, req.keep_alive);
+                    return;
+                }
+                let mut app_req = AppRequest::new(
+                    req.method,
+                    req.path,
+                    req.raw_path,
+                    req.body.as_bytes(),
+                );
+                if has_header_truthy(req.headers_raw, "x-glommio-forwarded") {
+                    app_req.forwarded = true;
+                }
+                if has_header_truthy(req.headers_raw, "x-glommio-no-forward") {
+                    app_req.no_forward = true;
+                }
+                let (outcome, effs) = shard.dispatch_http(&mut app, &app_req, now().as_nanos());
+                pending_effects.extend(effs);
+                match outcome {
+                    AppOutcome::Respond(resp) => {
+                        responder.respond(
+                            resp.status,
+                            resp.content_type,
+                            &resp.body,
+                            req.keep_alive,
+                        );
+                    }
+                    AppOutcome::ForwardLocalCore { target_core, .. } => {
+                        forwarded_local = forwarded_local.saturating_add(1);
+                        let token = responder.defer(req.keep_alive);
+                        if let Some(tx) = shared.shard_txs.get(target_core) {
+                            let _ = tx.try_send(ShardMsg::HttpForward {
+                                reply_core: shard_id,
+                                token,
+                                method: String::from(req.method),
+                                path: String::from(req.path),
+                                raw_path: String::from(req.raw_path),
+                                body: req.body.as_bytes().to_vec(),
+                                forwarded: app_req.forwarded,
+                                no_forward: app_req.no_forward,
+                            });
+                        }
+                    }
+                    AppOutcome::Forward { owner_http_addr, .. } => {
+                        forwarded_remote = forwarded_remote.saturating_add(1);
+                        let token = responder.defer(req.keep_alive);
+                        let _ = shared.core0_cmd_tx.try_send(Core0Cmd::RemoteForward {
+                            reply_core: shard_id,
+                            token,
+                            owner_addr: owner_http_addr,
+                            method: String::from(req.method),
+                            raw_path: String::from(req.raw_path),
+                            body: req.body.as_bytes().to_vec(),
+                        });
+                    }
+                }
+            },
+            |_msg, _reply| {},
+        );
+
+        let admin_outcome = if let Some(ref mut srv) = admin_server {
+            srv.poll(
+                stack.sockets_mut(),
+                uptime_ms,
+                scan_listeners,
+                |req, responder| {
+                    if let Some(route) = cfg.admin.match_route(req.path) {
+                        let cached = admin_cache.load();
+                        respond_cached_admin(route, &cached, responder, req.keep_alive);
+                    } else {
+                        responder.respond(
+                            "404 Not Found",
+                            "application/json",
+                            b"{\"error\":\"admin_route_not_found\"}\n",
+                            req.keep_alive,
+                        );
+                    }
+                },
+                |_msg, _reply| {},
+            )
+        } else {
+            Default::default()
+        };
+
+        // 5. Execute local ShardEffects (lock-free NVMe FUA WAL writes + coalesced meta reports).
+        if !pending_effects.is_empty() {
+            had_work = true;
+            meta_coalesce.clear();
+            let eff_ns = now().as_nanos();
+            for eff in pending_effects.drain(..) {
+                match eff {
+                    ShardEffect::PersistTabletWal {
+                        tablet_id,
+                        lsn,
+                        payload,
+                    } => {
+                        if wal.has_local_disk() {
+                            wal.persist_tablet_wal(tablet_id, lsn, &payload, eff_ns);
+                        } else {
+                            let _ = shared.core0_cmd_tx.try_send(Core0Cmd::FallbackWalWrite {
+                                tablet_id,
+                                lsn,
+                                payload,
+                            });
+                        }
+                    }
+                    ShardEffect::ReportTabletMeta {
+                        tablet_id,
+                        lsn,
+                        dirty,
+                        item_count,
+                    } => {
+                        meta_coalesce.insert(tablet_id, (lsn, dirty, item_count));
+                    }
+                    ShardEffect::TriggerAllCheckpoints => {
+                        let _ = shared.core0_cmd_tx.try_send(Core0Cmd::TriggerCheckpoints);
+                    }
+                }
+            }
+            for (tablet_id, (lsn, dirty, item_count)) in meta_coalesce.iter() {
+                let _ = shared.core0_cmd_tx.try_send(Core0Cmd::TabletMeta {
+                    tablet_id: *tablet_id,
+                    lsn: *lsn,
+                    dirty: *dirty,
+                    item_count: *item_count,
+                });
+            }
+        }
+
+        let (flush_ms, flush_changed) = stack.flush_egress();
+        if flush_ms.saturating_sub(last_stats_ms) >= 40 || had_work {
+            last_stats_ms = flush_ms;
+            publish_core_stats(
+                &shared,
+                shard_id,
+                &stack,
+                &wal,
+                app_requests,
+                forwarded_local,
+                forwarded_remote,
+            );
+        }
+
+        let busy = stack.has_rx_pending()
+            || polled.socket_changed
+            || flush_changed
+            || had_work
+            || app_outcome.has_pending_work
+            || admin_outcome.has_pending_work
+            || !shard_rx.is_empty()
+            || !done_rx.is_empty();
+
+        if busy {
+            yield_now().await;
+        } else {
+            let next_tick_ms = 20u64.saturating_sub(flush_ms.saturating_sub(last_tick_ms));
+            let budget = Duration::from_millis(next_tick_ms.clamp(1, 20));
+            wait_net_or_channels::<ShardMsg, ForwardDone, ()>(
+                &mut stack,
+                budget,
+                &mut shard_rx,
+                &mut staged_msg,
+                &mut done_rx,
+                &mut staged_done,
+                None,
+            )
+            .await;
+        }
+    }
+
+    publish_core_stats(
+        &shared,
+        shard_id,
+        &stack,
+        &wal,
+        app_requests,
+        forwarded_local,
+        forwarded_remote,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn publish_core_stats(
+    shared: &ClusterShared,
+    shard_id: usize,
+    stack: &MetalNetStack<'_>,
+    wal: &ClusterWalStore,
+    app_requests: u64,
+    forwarded_local: u64,
+    forwarded_remote: u64,
+) {
+    if let Some(st) = shared.core_stats.get(shard_id) {
+        let nv = wal.inspect();
+        st.publish(
+            stack.rx_packets(),
+            stack.tx_packets(),
+            stack.tx_drops(),
+            app_requests,
+            forwarded_local,
+            forwarded_remote,
+            nv.wal_frames,
+            nv.wal_bytes,
+            nv.last_fua_us,
+            nv.max_fua_us,
+        );
+    }
+}
+
+fn respond_cached_admin(
+    route: AdminRoute,
+    cached: &AdminResponses,
+    responder: &mut glommio_metal_net::HttpResponder<'_>,
+    keep_alive: bool,
+) {
+    match route {
+        AdminRoute::Cluster => {
+            responder.respond("200 OK", "application/json", &cached.cluster_json, keep_alive);
+        }
+        AdminRoute::Metrics => {
+            responder.respond(
+                "200 OK",
+                "text/plain; version=0.0.4; charset=utf-8",
+                &cached.metrics_text,
+                keep_alive,
+            );
+        }
+        AdminRoute::Health => {
+            responder.respond("200 OK", "application/json", &cached.health_json, keep_alive);
+        }
     }
 }
 
@@ -760,12 +1088,14 @@ fn map_content_type(headers: &BTreeMap<String, String>) -> &'static str {
 async fn forward_worker_task(
     http: MetalHttpClient,
     mut rx: MetalReceiver<ForwardJob>,
-    done_tx: MetalSender<ForwardDone>,
+    reply_txs: Vec<MetalSender<ForwardDone>>,
+    fwd_inflight: Rc<Cell<usize>>,
 ) {
     while let Some(job) = rx.recv().await {
         match job {
             ForwardJob::Stop => break,
             ForwardJob::Proxy {
+                reply_core,
                 token,
                 owner_addr,
                 method,
@@ -796,7 +1126,10 @@ async fn forward_worker_task(
                             .into_bytes(),
                     },
                 };
-                let _ = done_tx.try_send(done);
+                fwd_inflight.set(fwd_inflight.get().saturating_sub(1));
+                if let Some(tx) = reply_txs.get(reply_core) {
+                    let _ = tx.try_send(done);
+                }
             }
         }
     }
@@ -835,17 +1168,36 @@ fn from_smol_endpoint(ep: IpEndpoint) -> Option<SocketAddr> {
     }
 }
 
-/// Parks Core 0 via `MetalNetStack::wait_for_activity` strictly when no
-/// sibling Core-0 async worker (`s3_inflight == 0 && fwd_inflight == 0`) can
-/// borrow `net`.
-#[allow(clippy::await_holding_refcell_ref)]
-async fn wait_idle_stack(net: &Rc<RefCell<MetalNetStack<'static>>>, budget: Duration) {
-    net.borrow_mut().wait_for_activity(budget).await;
+/// Parks Core 0 via `wait_net_or_channels` strictly when no sibling Core-0
+/// async worker (`s3_inflight == 0 && fwd_inflight == 0`) can borrow `net`.
+#[allow(clippy::await_holding_refcell_ref, clippy::too_many_arguments)]
+async fn wait_core0_idle(
+    net: &Rc<RefCell<MetalNetStack<'static>>>,
+    budget: Duration,
+    shard_rx: &mut MetalReceiver<ShardMsg>,
+    staged_shard: &mut Option<ShardMsg>,
+    done_rx: &mut MetalReceiver<ForwardDone>,
+    staged_done: &mut Option<ForwardDone>,
+    cmd_rx: &mut MetalReceiver<Core0Cmd>,
+    staged_cmd: &mut Option<Core0Cmd>,
+) {
+    let mut st = net.borrow_mut();
+    wait_net_or_channels(
+        &mut st,
+        budget,
+        shard_rx,
+        staged_shard,
+        done_rx,
+        staged_done,
+        Some((cmd_rx, staged_cmd)),
+    )
+    .await;
 }
 
-/// Boots the bare-metal UEFI kernel, probes hardware, initializes clustering
-/// (standalone 1-node or multi-AZ cluster via IMDSv2 `user_data`), and runs
-/// `A` until graceful shutdown (ACPI power button / PSCI / `/shutdown`).
+/// Boots the bare-metal UEFI kernel, probes hardware (`IoTopologyPolicy::Auto`),
+/// initializes clustering (standalone 1-node or multi-AZ cluster via IMDSv2
+/// `user_data`), scales across all hardware RSS NIC + NVMe queues, and runs `A`
+/// until graceful shutdown (ACPI power button / PSCI / `/shutdown`).
 ///
 /// # Safety
 /// Must only be invoked once from `efi_main` with valid UEFI firmware pointers.
@@ -907,14 +1259,12 @@ pub unsafe fn run_uefi_app<A: MetalApp>(
         pci_devices.len()
     );
 
-    // 4. Auto-probe NIC (ENA / VirtIO-Net), NVMe / VirtIO-Blk, RNG, and watchdog.
+    // 4. Policy-driven PCIe auto-probe (NIC RSS queues, per-core NVMe queues, RNG, watchdog).
     let probe_cfg = ProbeConfig::default()
         .with_initial_seed(kernel.boot_tsc())
         .with_watchdog_heartbeat_secs(node_cfg.watchdog_secs);
     let mut devices = kernel.with_frame_provider(|pages| {
         // SAFETY: All PCIe BARs mapped UC MMIO by `harden_and_boot_smp`.
-        // Pin NIC to a single Core-0 queue (`SingleQueueShared`) because the
-        // cluster engine drives SWIM, Raft, S3, forwarding, and HTTP on Core 0.
         unsafe {
             MetalDevices::probe_with_policy(
                 &pci,
@@ -922,7 +1272,7 @@ pub unsafe fn run_uefi_app<A: MetalApp>(
                 kernel.direct_map(),
                 pages,
                 probe_cfg,
-                IoTopologyPolicy::SingleQueueShared,
+                node_cfg.io_policy,
                 kernel.apic_ids(),
                 device_irq_vector,
             )
@@ -943,9 +1293,12 @@ pub unsafe fn run_uefi_app<A: MetalApp>(
         .expect("no supported NIC (AWS ENA or virtio-net) found on PCIe bus");
     let nic_driver = String::from(nic.driver_name());
     let mac = nic.mac_address();
+    let io_mode = devices.topology.mode.as_str();
+    let net_q_count = devices.topology.net_queue_count;
+    let nvme_q_count = 1 + devices.extra_nvme_queues.len();
     let _ = writeln!(
         serial,
-        "[{tag}] NIC={nic_driver} mac={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} msix={} rss={}",
+        "[{tag}] I/O topology: mode={io_mode} net_q={net_q_count} nvme_q={nvme_q_count} cores={online_cores} nic={nic_driver} mac={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} msix={} rss={}",
         mac[0],
         mac[1],
         mac[2],
@@ -965,7 +1318,48 @@ pub unsafe fn run_uefi_app<A: MetalApp>(
     seed_metal_rng(&seed_buf);
     let _ = writeln!(serial, "[{tag}] crypto_caps={crypto_caps}");
 
-    // Recover prior crash record (if any) + Raft & tablet NVMe WAL.
+    // Configure multi-queue RSS pool with Layer 3 cross-core steering for Core 0's
+    // DHCPv4, outbound client replies (IMDSv2/S3/VPC forward), and SWIM/Raft UDP.
+    let primary_irq_slot = devices.topology.net_irq_slots.first().copied().unwrap_or(0);
+    let steer_cfg = RssSteerConfig::default_client_steering().with_extra_udp_ports([
+        glommio_metal_cluster_core::DEFAULT_SWIM_PORT,
+        glommio_metal_cluster_core::DEFAULT_RAFT_PORT,
+        0,
+        0,
+    ]);
+    let pool = MetalNetPool::from_devices(
+        nic,
+        devices.extra_nics,
+        &devices.topology,
+        NetStackConfig::new(devices.rng_entropy, primary_irq_slot)
+            .with_fallback_ipv4(None)
+            .with_rss_steer(Some(steer_cfg)),
+    );
+    let local_shards = pool.queue_count().min(online_cores);
+    let rss_workers_count = local_shards.saturating_sub(1);
+
+    // Materialize dedicated per-core NVMe block queues for AP RSS shards (`1..local_shards`).
+    let mut ap_wal_devs: Vec<MetalTakeCell<MetalBlockDevice>> = Vec::new();
+    if rss_workers_count > 0 && devices.block.is_some() && !devices.extra_nvme_queues.is_empty() {
+        let mut extra_qs = devices.extra_nvme_queues;
+        kernel.with_frame_provider(|pages| {
+            for (idx, q) in extra_qs.drain(..).take(rss_workers_count).enumerate() {
+                let lbl = format!("PCIe NVMe (AP-RSS-{})", idx + 1);
+                if let Some(dev) =
+                    MetalBlockDevice::from_nvme_queue(q, pages, DEFAULT_NVME_DMA_PAGES, lbl)
+                {
+                    ap_wal_devs.push(MetalTakeCell::new(dev));
+                }
+            }
+        });
+    }
+    let total_wal_slices = if devices.block.is_some() {
+        1 + ap_wal_devs.len()
+    } else {
+        1
+    };
+
+    // Recover prior crash record (if any) + Core 0's Raft & disjoint tablet NVMe WAL slice.
     let mut block_dev = devices.block;
     if let Some(rec) = block_dev.as_mut().and_then(read_crash_sector) {
         let _ = writeln!(
@@ -975,32 +1369,68 @@ pub unsafe fn run_uefi_app<A: MetalApp>(
             rec.message()
         );
     }
-    let (mut wal, recovered_raft) = ClusterWalStore::open_and_recover(block_dev);
+    let (mut wal, recovered_raft) =
+        ClusterWalStore::open_primary_and_recover(block_dev, total_wal_slices);
     let _ = writeln!(
         serial,
-        "[{tag}] WAL={} recovered_frames={} recovered_raft={}",
+        "[{tag}] WAL={} slices={total_wal_slices} recovered_frames={} recovered_raft={}",
         wal.label,
         wal.recovered_frames,
         recovered_raft.is_some()
     );
 
-    let primary_irq_slot = devices.topology.net_irq_slots.first().copied().unwrap_or(0);
-    let pool = MetalNetPool::from_devices(
-        nic,
-        devices.extra_nics,
-        &devices.topology,
-        NetStackConfig::new(devices.rng_entropy, primary_irq_slot).with_fallback_ipv4(None),
-    );
+    // Wire cross-core channels for Core 0 + AP RSS workers + any extra idle APs.
+    let (core0_shard_tx, mut core0_shard_rx) = metal_unbounded_channel::<ShardMsg>();
+    let (core0_done_tx, mut core0_done_rx) = metal_unbounded_channel::<ForwardDone>();
+    let (core0_cmd_tx, mut core0_cmd_rx) = metal_unbounded_channel::<Core0Cmd>();
 
-    let mut ap_stop_txs = Vec::with_capacity(aps_online);
-    let mut ap_stop_rxs = Vec::with_capacity(aps_online);
+    let mut shard_txs = Vec::with_capacity(local_shards);
+    shard_txs.push(core0_shard_tx);
+    let mut reply_txs = Vec::with_capacity(local_shards);
+    reply_txs.push(core0_done_tx);
+
+    let mut ap_shard_rxs = Vec::with_capacity(rss_workers_count);
+    let mut ap_done_rxs = Vec::with_capacity(rss_workers_count);
+    for _ in 0..rss_workers_count {
+        let (stx, srx) = metal_unbounded_channel::<ShardMsg>();
+        let (dtx, drx) = metal_unbounded_channel::<ForwardDone>();
+        shard_txs.push(stx);
+        reply_txs.push(dtx);
+        ap_shard_rxs.push(MetalTakeCell::new(srx));
+        ap_done_rxs.push(MetalTakeCell::new(drx));
+    }
+
+    let mut ap_idle_stop_txs = Vec::with_capacity(aps_online);
+    let mut ap_idle_stop_rxs = Vec::with_capacity(aps_online);
     for _ in 0..aps_online {
         let (tx, rx) = metal_unbounded_channel::<()>();
-        ap_stop_txs.push(tx);
-        ap_stop_rxs.push(MetalTakeCell::new(rx));
+        ap_idle_stop_txs.push(tx);
+        ap_idle_stop_rxs.push(MetalTakeCell::new(rx));
     }
+
+    let ap_net_workers: Vec<MetalTakeCell<MetalNetWorkerSpec>> = pool
+        .workers
+        .into_iter()
+        .take(rss_workers_count)
+        .map(MetalTakeCell::new)
+        .collect();
+    let core_stats: Vec<RssCoreStats> = (0..local_shards).map(|_| RssCoreStats::new()).collect();
+    let shared_rss_steer = pool.shared_rss_steer;
+
     let shared = Arc::new(ClusterShared {
-        ap_stop_rxs,
+        log_tag: tag,
+        local_shards,
+        total_wal_slices,
+        ap_net_workers,
+        ap_wal_devs,
+        ap_shard_rxs,
+        ap_done_rxs,
+        ap_idle_stop_rxs,
+        shard_txs,
+        reply_txs,
+        core0_cmd_tx,
+        core_stats,
+        admin_cache: SharedAdminCache::new(),
         shutdown_requested: AtomicBool::new(false),
     });
 
@@ -1012,11 +1442,12 @@ pub unsafe fn run_uefi_app<A: MetalApp>(
 
     let acpi_powered_off = kernel.run_bsp_and_aps(
         Arc::clone(&shared),
-        ap_idle_main,
+        ap_entry_main::<A>,
         move |_ctx, bsp_shared| async move {
             let net: Rc<RefCell<MetalNetStack<'static>>> = Rc::new(RefCell::new(pool.primary));
 
-            // Phase 1: Acquire authoritative DHCPv4 lease.
+            // Phase 1: Acquire authoritative DHCPv4 lease (AP RSS workers are already
+            // polling secondary queues and steering any DHCPv4 replies to Core 0).
             let local_ip = loop {
                 let (ip_opt, change) = {
                     let mut st = net.borrow_mut();
@@ -1038,17 +1469,18 @@ pub unsafe fn run_uefi_app<A: MetalApp>(
             };
 
             // Phase 2: Calibrated wall clock + WebPKI TLS 1.3 outbound HTTP client
-            // (and a plaintext peer-forwarding client sharing the same stack).
+            // (and a plaintext peer-forwarding client sharing the same Core 0 stack).
             let clock = MetalWallClock::from_unix_now_secs(FALLBACK_UNIX_SECS);
             let mut http_cfg = MetalHttpClientConfig::new();
             if let Ok(tls_cfg) = build_tls13_client_config_webpki(Arc::new(clock.clone())) {
                 http_cfg = http_cfg.with_tls_config(tls_cfg);
             }
             let http_client = MetalHttpClient::new(Rc::clone(&net), http_cfg);
-            let fwd_http_client = MetalHttpClient::new(Rc::clone(&net), MetalHttpClientConfig::new());
+            let fwd_http_client =
+                MetalHttpClient::new(Rc::clone(&net), MetalHttpClientConfig::new());
 
             // Phase 3: Fetch EC2 IMDSv2 user-data, AZ, and UTC clock calibration.
-            let (cfg, imds_ok) = fetch_imds_boot_config(
+            let (mut cfg, imds_ok) = fetch_imds_boot_config(
                 &http_client,
                 &clock,
                 &mut watchdog,
@@ -1056,6 +1488,12 @@ pub unsafe fn run_uefi_app<A: MetalApp>(
                 tag,
             )
             .await;
+            if cfg.num_shards <= 1 && local_shards > 1 {
+                cfg.num_shards = local_shards as u16;
+            }
+            if let Some(ref steer) = shared_rss_steer {
+                steer.set_extra_udp_ports([cfg.swim_port, cfg.raft_port, 0, 0]);
+            }
             let node_epoch = cfg
                 .node_epoch
                 .unwrap_or_else(|| clock.unix_now_secs().max(1));
@@ -1063,10 +1501,11 @@ pub unsafe fn run_uefi_app<A: MetalApp>(
                 let mut s = MetalSerial::new();
                 let _ = writeln!(
                     s,
-                    "[{tag}] config (imds={imds_ok}): cluster={} node_id={:?} az={} voters={:?} seeds={} s3_bucket={} admin={:?}",
+                    "[{tag}] config (imds={imds_ok}): cluster={} node_id={:?} az={} shards={} voters={:?} seeds={} s3_bucket={} admin={:?}",
                     cfg.cluster_name,
                     cfg.node_id,
                     cfg.az,
+                    local_shards,
                     cfg.initial_voters,
                     cfg.seeds.len(),
                     cfg.s3_bucket,
@@ -1084,12 +1523,16 @@ pub unsafe fn run_uefi_app<A: MetalApp>(
             let mut s3_inflight: usize = 0;
 
             let (fwd_tx, fwd_rx) = metal_unbounded_channel::<ForwardJob>();
-            let (fwd_done_tx, mut fwd_done_rx) = metal_unbounded_channel::<ForwardDone>();
-            let fwd_worker = spawn_local(forward_worker_task(fwd_http_client, fwd_rx, fwd_done_tx));
-            let mut fwd_inflight: usize = 0;
+            let fwd_inflight = Rc::new(Cell::new(0usize));
+            let fwd_worker = spawn_local(forward_worker_task(
+                fwd_http_client,
+                fwd_rx,
+                bsp_shared.reply_txs.clone(),
+                Rc::clone(&fwd_inflight),
+            ));
 
             // Phase 5: Initialize generic ClusterEngine<A::Partition>, A::default(),
-            // and bind UDP (:7946/:7947) + App (:8080) + Dedicated Admin HTTP.
+            // broadcast ShardMsg::Init to AP RSS shards, and bind Core 0 sockets.
             let mut app = A::default();
             let mut engine: ClusterEngine<A::Partition> = ClusterEngine::new(
                 cfg.clone(),
@@ -1097,7 +1540,34 @@ pub unsafe fn run_uefi_app<A: MetalApp>(
                 node_epoch,
                 recovered_raft.as_deref(),
                 now().as_nanos(),
+            )
+            .with_local_shards(local_shards);
+
+            let initial_topo = Arc::new(engine.export_shard_topology());
+            let mut last_broadcast_topo_gen = engine.topology_gen();
+            let init_rt = build_node_runtime_info(
+                arch_label,
+                &nic_driver,
+                now().as_nanos() / 1_000_000,
+                clock.unix_now_secs(),
+                online_cores as u16,
+                &wal,
+                0,
+                0,
+                0,
+                0,
+                &bsp_shared.core_stats,
             );
+            refresh_admin_cache(&engine, &init_rt, &bsp_shared.admin_cache);
+
+            for q in 1..local_shards {
+                if let Some(tx) = bsp_shared.shard_txs.get(q) {
+                    let _ = tx.try_send(ShardMsg::Init {
+                        cfg: cfg.clone(),
+                        initial_topo: Arc::clone(&initial_topo),
+                    });
+                }
+            }
 
             let timeouts = ConnTimeoutConfig {
                 tls_handshake_ms: 3_000,
@@ -1152,7 +1622,7 @@ pub unsafe fn run_uefi_app<A: MetalApp>(
                 let mut s = MetalSerial::new();
                 let _ = writeln!(
                     s,
-                    "[{tag}] READY node={} app={} ip={local_ip} swim=:{} raft=:{} app=:{} admin={:?} s3={s3_enabled}",
+                    "[{tag}] READY node={} app={} ip={local_ip} mode={io_mode} shards={local_shards} swim=:{} raft=:{} app=:{} admin={:?} s3={s3_enabled}",
                     engine.node_id(),
                     app.service_name(),
                     cfg.swim_port,
@@ -1168,15 +1638,21 @@ pub unsafe fn run_uefi_app<A: MetalApp>(
             let mut raft_rx_spill: Vec<(SocketAddr, Vec<u8>)> = Vec::with_capacity(16);
             let mut arp_guard = MetalUdpArpGuard::new();
             let mut pending_actions: Vec<ClusterAction> = Vec::with_capacity(64);
+            let mut staged_shard: Option<ShardMsg> = None;
+            let mut staged_done: Option<ForwardDone> = None;
+            let mut staged_cmd: Option<Core0Cmd> = None;
             let mut last_tick_ms = 0u64;
             let mut last_wdt_ms = 0u64;
             let mut last_acpi_poll_ms = 0u64;
-            let mut app_requests: u64 = 0;
+            let mut last_admin_cache_ms = 0u64;
+            let mut core0_app_requests: u64 = 0;
+            let mut core0_fwd_local: u64 = 0;
+            let mut core0_fwd_remote: u64 = 0;
             let mut shutdown_at_ms: Option<u64> = None;
             let mut acpi_poweroff = false;
 
             loop {
-                // 1. Poll NIC ingress and drain inbound SWIM + Raft UDP datagrams.
+                // 1. Poll NIC ingress (including RSS-steered frames from APs) and drain SWIM + Raft UDP.
                 swim_rx_batch.clear();
                 raft_rx_batch.clear();
                 swim_rx_batch.append(&mut swim_rx_spill);
@@ -1254,8 +1730,136 @@ pub unsafe fn run_uefi_app<A: MetalApp>(
                     pending_actions.extend(engine.on_raft_udp(from, &raw, now_ns));
                 }
 
-                // 3. Drain completed async S3 and cross-node HTTP forward operations.
+                // 3. Drain cross-core AP commands, intra-node HttpForwards, S3 completions, and deferred replies.
                 let mut had_async_done = false;
+                while let Some(cmd) = staged_cmd.take().or_else(|| core0_cmd_rx.try_recv().ok()) {
+                    had_async_done = true;
+                    match cmd {
+                        Core0Cmd::TabletMeta {
+                            tablet_id,
+                            lsn,
+                            dirty,
+                            item_count,
+                        } => {
+                            engine.on_shard_tablet_meta(tablet_id, lsn, dirty, item_count);
+                        }
+                        Core0Cmd::SnapshotReady {
+                            tablet_id,
+                            epoch,
+                            lsn,
+                            bytes,
+                            for_drain_epoch,
+                        } => {
+                            pending_actions.extend(engine.on_shard_snapshot_ready(
+                                tablet_id,
+                                epoch,
+                                lsn,
+                                bytes,
+                                for_drain_epoch,
+                                now().as_nanos(),
+                            ));
+                        }
+                        Core0Cmd::TriggerCheckpoints => {
+                            pending_actions.extend(engine.trigger_all_checkpoints(now().as_nanos()));
+                        }
+                        Core0Cmd::RemoteForward {
+                            reply_core,
+                            token,
+                            owner_addr,
+                            method,
+                            raw_path,
+                            body,
+                        } => {
+                            fwd_inflight.set(fwd_inflight.get().saturating_add(1));
+                            let _ = fwd_tx.try_send(ForwardJob::Proxy {
+                                reply_core,
+                                token,
+                                owner_addr,
+                                method,
+                                raw_path,
+                                body,
+                            });
+                        }
+                        Core0Cmd::FallbackWalWrite {
+                            tablet_id,
+                            lsn,
+                            payload,
+                        } => {
+                            wal.persist_tablet_wal(tablet_id, lsn, &payload, now().as_nanos());
+                        }
+                        #[cfg(feature = "qemu-exit")]
+                        Core0Cmd::ShutdownRequested => {
+                            if shutdown_at_ms.is_none() {
+                                shutdown_at_ms = Some(uptime_ms);
+                            }
+                        }
+                    }
+                }
+
+                while let Some(msg) = staged_shard
+                    .take()
+                    .or_else(|| core0_shard_rx.try_recv().ok())
+                {
+                    had_async_done = true;
+                    if let ShardMsg::HttpForward {
+                        reply_core,
+                        token,
+                        method,
+                        path,
+                        raw_path,
+                        body,
+                        forwarded,
+                        no_forward,
+                    } = msg
+                    {
+                        let app_req = AppRequest {
+                            method: &method,
+                            path: &path,
+                            raw_path: &raw_path,
+                            body: &body,
+                            forwarded,
+                            no_forward,
+                        };
+                        let (outcome, acts) =
+                            engine.dispatch_http(&mut app, &app_req, now().as_nanos());
+                        pending_actions.extend(acts);
+                        match outcome {
+                            AppOutcome::Respond(resp) => {
+                                if let Some(rtx) = bsp_shared.reply_txs.get(reply_core) {
+                                    let _ = rtx.try_send(ForwardDone {
+                                        token,
+                                        status: resp.status,
+                                        content_type: resp.content_type,
+                                        body: resp.body,
+                                    });
+                                }
+                            }
+                            AppOutcome::Forward { owner_http_addr, .. } => {
+                                core0_fwd_remote = core0_fwd_remote.saturating_add(1);
+                                fwd_inflight.set(fwd_inflight.get().saturating_add(1));
+                                let _ = fwd_tx.try_send(ForwardJob::Proxy {
+                                    reply_core,
+                                    token,
+                                    owner_addr: owner_http_addr,
+                                    method,
+                                    raw_path,
+                                    body,
+                                });
+                            }
+                            AppOutcome::ForwardLocalCore { .. } => {
+                                if let Some(rtx) = bsp_shared.reply_txs.get(reply_core) {
+                                    let _ = rtx.try_send(ForwardDone {
+                                        token,
+                                        status: "503 Service Unavailable",
+                                        content_type: "application/json",
+                                        body: b"{\"error\":\"shard_routing_changed\"}\n".to_vec(),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+
                 while let Ok(done) = s3_done_rx.try_recv() {
                     had_async_done = true;
                     s3_inflight = s3_inflight.saturating_sub(1);
@@ -1292,7 +1896,7 @@ pub unsafe fn run_uefi_app<A: MetalApp>(
                             ok,
                             error,
                         } => {
-                            engine.on_s3_hydrate_complete(
+                            pending_actions.extend(engine.on_s3_hydrate_complete(
                                 tablet_id,
                                 key,
                                 etag,
@@ -1301,14 +1905,16 @@ pub unsafe fn run_uefi_app<A: MetalApp>(
                                 ok,
                                 error,
                                 cur_ns,
-                            );
+                            ));
                         }
                     }
                 }
 
-                while let Ok(done) = fwd_done_rx.try_recv() {
+                while let Some(done) = staged_done
+                    .take()
+                    .or_else(|| core0_done_rx.try_recv().ok())
+                {
                     had_async_done = true;
-                    fwd_inflight = fwd_inflight.saturating_sub(1);
                     let _ = app_server.complete_deferred(
                         done.token,
                         done.status,
@@ -1325,7 +1931,8 @@ pub unsafe fn run_uefi_app<A: MetalApp>(
                     pending_actions.extend(engine.dispatch_app_tick(&mut app, uptime_ms, cur_ns));
                 }
 
-                // 5. Execute ClusterActions (NVMe FUA durability strictly before UDP sends).
+                // 5. Execute ClusterActions (NVMe FUA durability strictly before UDP sends,
+                //    and InstallShardSnapshot strictly before topology broadcast).
                 let had_actions = !pending_actions.is_empty();
                 dispatch_actions(
                     &mut pending_actions,
@@ -1339,23 +1946,60 @@ pub unsafe fn run_uefi_app<A: MetalApp>(
                     s3_enabled,
                     &s3_tx,
                     &mut s3_inflight,
+                    &bsp_shared.shard_txs,
                     &mut engine,
                     uptime_ms,
                 );
 
-                // 6. Poll App HTTP (:8080) and Dedicated Admin HTTP (:9644) servers.
-                let runtime_info = NodeRuntimeInfo {
-                    arch: String::from(arch_label),
-                    nic_driver: nic_driver.clone(),
+                // Broadcast updated topology snapshot to AP RSS shards whenever topology_gen advances.
+                if local_shards > 1 && engine.topology_gen() != last_broadcast_topo_gen {
+                    last_broadcast_topo_gen = engine.topology_gen();
+                    let snap = Arc::new(engine.export_shard_topology());
+                    for q in 1..local_shards {
+                        if let Some(tx) = bsp_shared.shard_txs.get(q) {
+                            let _ = tx.try_send(ShardMsg::UpdateTopology(Arc::clone(&snap)));
+                        }
+                    }
+                }
+
+                // 6. Aggregate node-wide telemetry across all cores and refresh AdminCache for APs.
+                let nv0 = wal.inspect();
+                if let Some(st0) = bsp_shared.core_stats.first() {
+                    st0.publish(
+                        net_rx,
+                        net_tx,
+                        net_drops,
+                        core0_app_requests,
+                        core0_fwd_local,
+                        core0_fwd_remote,
+                        nv0.wal_frames,
+                        nv0.wal_bytes,
+                        nv0.last_fua_us,
+                        nv0.max_fua_us,
+                    );
+                }
+                let runtime_info = build_node_runtime_info(
+                    arch_label,
+                    &nic_driver,
                     uptime_ms,
-                    unix_secs: clock.unix_now_secs(),
-                    cores: online_cores as u16,
-                    nvme: wal.inspect(),
-                    net_rx_packets: net_rx,
-                    net_tx_packets: net_tx,
-                    net_tx_drops: net_drops,
-                    app_requests,
-                };
+                    clock.unix_now_secs(),
+                    online_cores as u16,
+                    &wal,
+                    net_rx,
+                    net_tx,
+                    net_drops,
+                    core0_app_requests,
+                    &bsp_shared.core_stats,
+                );
+                if local_shards > 1
+                    && !matches!(cfg.admin.mode, AdminMode::Disabled)
+                    && uptime_ms.saturating_sub(last_admin_cache_ms) >= 100
+                {
+                    last_admin_cache_ms = uptime_ms;
+                    refresh_admin_cache(&engine, &runtime_info, &bsp_shared.admin_cache);
+                }
+
+                // 7. Poll Core 0 App HTTP (:8080) and Dedicated Admin HTTP (:9644) servers.
                 let scan_listeners = rx_delta > udp_rx_count;
                 let wall_ms = clock.unix_now_secs().saturating_mul(1000);
                 let mut app_http_actions: Vec<ClusterAction> = Vec::new();
@@ -1371,7 +2015,7 @@ pub unsafe fn run_uefi_app<A: MetalApp>(
                         wall_ms,
                         scan_listeners,
                         |req, responder| {
-                            app_requests = app_requests.saturating_add(1);
+                            core0_app_requests = core0_app_requests.saturating_add(1);
                             #[cfg(feature = "qemu-exit")]
                             if req.path == "/shutdown" {
                                 req_shutdown = true;
@@ -1414,16 +2058,34 @@ pub unsafe fn run_uefi_app<A: MetalApp>(
                                         req.keep_alive,
                                     );
                                 }
-                                AppOutcome::Forward { owner_http_addr, .. } => {
+                                AppOutcome::ForwardLocalCore { target_core, .. } => {
+                                    core0_fwd_local = core0_fwd_local.saturating_add(1);
                                     let token = responder.defer(req.keep_alive);
+                                    if let Some(tx) = bsp_shared.shard_txs.get(target_core) {
+                                        let _ = tx.try_send(ShardMsg::HttpForward {
+                                            reply_core: 0,
+                                            token,
+                                            method: String::from(req.method),
+                                            path: String::from(req.path),
+                                            raw_path: String::from(req.raw_path),
+                                            body: req.body.as_bytes().to_vec(),
+                                            forwarded: app_req.forwarded,
+                                            no_forward: app_req.no_forward,
+                                        });
+                                    }
+                                }
+                                AppOutcome::Forward { owner_http_addr, .. } => {
+                                    core0_fwd_remote = core0_fwd_remote.saturating_add(1);
+                                    let token = responder.defer(req.keep_alive);
+                                    fwd_inflight.set(fwd_inflight.get().saturating_add(1));
                                     let _ = fwd_tx.try_send(ForwardJob::Proxy {
+                                        reply_core: 0,
                                         token,
                                         owner_addr: owner_http_addr,
                                         method: String::from(req.method),
                                         raw_path: String::from(req.raw_path),
                                         body: req.body.as_bytes().to_vec(),
                                     });
-                                    fwd_inflight = fwd_inflight.saturating_add(1);
                                 }
                             }
                         },
@@ -1479,6 +2141,7 @@ pub unsafe fn run_uefi_app<A: MetalApp>(
                         s3_enabled,
                         &s3_tx,
                         &mut s3_inflight,
+                        &bsp_shared.shard_txs,
                         &mut engine,
                         flush_ms,
                     );
@@ -1497,19 +2160,26 @@ pub unsafe fn run_uefi_app<A: MetalApp>(
                     if let Some(ref mut wdt) = watchdog {
                         wdt.disable(&pci);
                     }
+                    // Drain Core-0 outbound HTTP/S3 workers BEFORE stopping AP RSS workers
+                    // so any in-flight TCP reply landing on a secondary queue still steers cleanly.
                     let _ = s3_tx.try_send(S3Job::Stop);
                     if let Some(task) = s3_worker {
                         task.await;
                     }
                     let _ = fwd_tx.try_send(ForwardJob::Stop);
                     fwd_worker.await;
-                    for tx in &ap_stop_txs {
+                    for q in 1..local_shards {
+                        if let Some(tx) = bsp_shared.shard_txs.get(q) {
+                            let _ = tx.try_send(ShardMsg::Stop);
+                        }
+                    }
+                    for tx in &ap_idle_stop_txs {
                         let _ = tx.try_send(());
                     }
                     break;
                 }
 
-                // 7. Cooperative yield or borrow-safe MSI-X idle sleep.
+                // 8. Cooperative yield or borrow-safe MSI-X + cross-core channel idle sleep.
                 let busy = rx_pending
                     || polled.socket_changed
                     || flush_changed
@@ -1517,9 +2187,12 @@ pub unsafe fn run_uefi_app<A: MetalApp>(
                     || had_async_done
                     || had_actions
                     || app_outcome.has_pending_work
-                    || admin_outcome.has_pending_work;
+                    || admin_outcome.has_pending_work
+                    || !core0_shard_rx.is_empty()
+                    || !core0_done_rx.is_empty()
+                    || !core0_cmd_rx.is_empty();
 
-                if s3_inflight > 0 || fwd_inflight > 0 {
+                if s3_inflight > 0 || fwd_inflight.get() > 0 {
                     if busy {
                         yield_now().await;
                     } else {
@@ -1530,9 +2203,43 @@ pub unsafe fn run_uefi_app<A: MetalApp>(
                 } else {
                     let next_tick_ms = 20u64.saturating_sub(flush_ms.saturating_sub(last_tick_ms));
                     let budget = Duration::from_millis(next_tick_ms.clamp(1, 20));
-                    wait_idle_stack(&net, budget).await;
+                    wait_core0_idle(
+                        &net,
+                        budget,
+                        &mut core0_shard_rx,
+                        &mut staged_shard,
+                        &mut core0_done_rx,
+                        &mut staged_done,
+                        &mut core0_cmd_rx,
+                        &mut staged_cmd,
+                    )
+                    .await;
                 }
             }
+
+            // Log final per-core RSS & steering summary before powering off.
+            let mut summary = String::new();
+            for (cid, st) in bsp_shared.core_stats.iter().enumerate() {
+                let _ = write!(
+                    summary,
+                    " core{cid}(rx={},tx={},app={},fwd_l={},fwd_r={},wal={})",
+                    st.rx_packets.load(Ordering::Relaxed),
+                    st.tx_packets.load(Ordering::Relaxed),
+                    st.app_requests.load(Ordering::Relaxed),
+                    st.forwarded_local.load(Ordering::Relaxed),
+                    st.forwarded_remote.load(Ordering::Relaxed),
+                    st.wal_frames.load(Ordering::Relaxed),
+                );
+            }
+            let (steered, steer_drops) = match &shared_rss_steer {
+                Some(s) => (s.steered_frames(), s.steered_drops()),
+                None => (0, 0),
+            };
+            let mut s = MetalSerial::new();
+            let _ = writeln!(
+                s,
+                "[{tag}] RSS summary:{summary} steered={steered} steer_drops={steer_drops}"
+            );
 
             acpi_poweroff
         },
@@ -1561,6 +2268,87 @@ pub unsafe fn run_uefi_app<A: MetalApp>(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn build_node_runtime_info(
+    arch_label: &str,
+    nic_driver: &str,
+    uptime_ms: u64,
+    unix_secs: u64,
+    cores: u16,
+    wal0: &ClusterWalStore,
+    net_rx0: u64,
+    net_tx0: u64,
+    net_drops0: u64,
+    app_reqs0: u64,
+    core_stats: &[RssCoreStats],
+) -> NodeRuntimeInfo {
+    let mut nvme = wal0.inspect();
+    let mut total_rx = net_rx0;
+    let mut total_tx = net_tx0;
+    let mut total_drops = net_drops0;
+    let mut total_app_reqs = app_reqs0;
+    for st in core_stats.iter().skip(1) {
+        total_rx = total_rx.saturating_add(st.rx_packets.load(Ordering::Relaxed));
+        total_tx = total_tx.saturating_add(st.tx_packets.load(Ordering::Relaxed));
+        total_drops = total_drops.saturating_add(st.tx_drops.load(Ordering::Relaxed));
+        total_app_reqs = total_app_reqs.saturating_add(st.app_requests.load(Ordering::Relaxed));
+        nvme.wal_frames = nvme
+            .wal_frames
+            .saturating_add(st.wal_frames.load(Ordering::Relaxed));
+        nvme.wal_bytes = nvme
+            .wal_bytes
+            .saturating_add(st.wal_bytes.load(Ordering::Relaxed));
+        let ap_last = st.last_fua_us.load(Ordering::Relaxed);
+        if ap_last > 0 {
+            nvme.last_fua_us = ap_last;
+        }
+        nvme.max_fua_us = nvme.max_fua_us.max(st.max_fua_us.load(Ordering::Relaxed));
+    }
+    NodeRuntimeInfo {
+        arch: String::from(arch_label),
+        nic_driver: String::from(nic_driver),
+        uptime_ms,
+        unix_secs,
+        cores,
+        nvme: NvmeInspect {
+            enabled: nvme.enabled,
+            wal_frames: nvme.wal_frames,
+            wal_bytes: nvme.wal_bytes,
+            last_fua_us: nvme.last_fua_us,
+            max_fua_us: nvme.max_fua_us,
+        },
+        net_rx_packets: total_rx,
+        net_tx_packets: total_tx,
+        net_tx_drops: total_drops,
+        app_requests: total_app_reqs,
+    }
+}
+
+fn refresh_admin_cache<P: PartitionState>(
+    engine: &ClusterEngine<P>,
+    runtime: &NodeRuntimeInfo,
+    cache: &SharedAdminCache,
+) {
+    let cfg = &engine.config().admin;
+    let cluster_path = cfg.cluster_path();
+    let metrics_path = cfg.metrics_path();
+    let health_path = cfg.health_path();
+    let cluster_json = engine
+        .handle_admin_http(&cluster_path, runtime)
+        .map_or_else(Vec::new, |(_, _, b)| b);
+    let metrics_text = engine
+        .handle_admin_http(&metrics_path, runtime)
+        .map_or_else(Vec::new, |(_, _, b)| b);
+    let health_json = engine
+        .handle_admin_http(&health_path, runtime)
+        .map_or_else(Vec::new, |(_, _, b)| b);
+    cache.store(Arc::new(AdminResponses {
+        cluster_json,
+        metrics_text,
+        health_json,
+    }));
+}
+
+#[allow(clippy::too_many_arguments)]
 fn dispatch_actions<P: PartitionState>(
     actions: &mut Vec<ClusterAction>,
     net: &Rc<RefCell<MetalNetStack<'static>>>,
@@ -1573,6 +2361,7 @@ fn dispatch_actions<P: PartitionState>(
     s3_enabled: bool,
     s3_tx: &MetalSender<S3Job>,
     s3_inflight: &mut usize,
+    shard_txs: &[MetalSender<ShardMsg>],
     engine: &mut ClusterEngine<P>,
     now_ms: u64,
 ) {
@@ -1623,6 +2412,60 @@ fn dispatch_actions<P: PartitionState>(
                     );
                 }
             }
+            ClusterAction::RequestShardSnapshot {
+                target_core,
+                tablet_id,
+                epoch,
+                for_drain_epoch,
+            } => {
+                if let Some(tx) = shard_txs.get(target_core) {
+                    let _ = tx.try_send(ShardMsg::RequestSnapshot {
+                        tablet_id,
+                        epoch,
+                        for_drain_epoch,
+                    });
+                }
+            }
+            ClusterAction::InstallShardSnapshot {
+                target_core,
+                tablet_id,
+                raw_snapshot,
+                s3_key,
+                s3_etag,
+            } => {
+                if let Some(tx) = shard_txs.get(target_core) {
+                    let _ = tx.try_send(ShardMsg::InstallSnapshot {
+                        tablet_id,
+                        raw_snapshot,
+                        s3_key,
+                        s3_etag,
+                    });
+                }
+            }
+            ClusterAction::MarkShardCheckpointed {
+                target_core,
+                tablet_id,
+                lsn,
+                s3_key,
+                s3_etag,
+            } => {
+                if let Some(tx) = shard_txs.get(target_core) {
+                    let _ = tx.try_send(ShardMsg::MarkCheckpointed {
+                        tablet_id,
+                        lsn,
+                        s3_key,
+                        s3_etag,
+                    });
+                }
+            }
+            ClusterAction::DropShardTablet {
+                target_core,
+                tablet_id,
+            } => {
+                if let Some(tx) = shard_txs.get(target_core) {
+                    let _ = tx.try_send(ShardMsg::DropTablet { tablet_id });
+                }
+            }
             ClusterAction::S3PutTabletSnapshot {
                 tablet_id,
                 epoch: _,
@@ -1663,7 +2506,7 @@ fn dispatch_actions<P: PartitionState>(
                     let _ = s3_tx.try_send(S3Job::Hydrate { tablet_id, prefix });
                     *s3_inflight += 1;
                 } else {
-                    engine.on_s3_hydrate_complete(
+                    deferred_followups.extend(engine.on_s3_hydrate_complete(
                         tablet_id,
                         None,
                         None,
@@ -1672,29 +2515,64 @@ fn dispatch_actions<P: PartitionState>(
                         true,
                         None,
                         now().as_nanos(),
-                    );
+                    ));
                 }
             }
         }
     }
     if !deferred_followups.is_empty() {
         for act in deferred_followups {
-            if let ClusterAction::SendRaftUdp { to, payload } = act
-                && let Some(ep) = to_smol_endpoint(to)
-            {
-                let mut st = net.borrow_mut();
-                arp_guard.send_isolated(
-                    &mut st,
-                    raft_udp,
-                    ep,
-                    &payload,
-                    now_ms,
-                    |data, remote| {
-                        if let Some(sa) = from_smol_endpoint(remote) {
-                            raft_rx_spill.push((sa, data.to_vec()));
-                        }
-                    },
-                );
+            match act {
+                ClusterAction::SendRaftUdp { to, payload } => {
+                    if let Some(ep) = to_smol_endpoint(to) {
+                        let mut st = net.borrow_mut();
+                        arp_guard.send_isolated(
+                            &mut st,
+                            raft_udp,
+                            ep,
+                            &payload,
+                            now_ms,
+                            |data, remote| {
+                                if let Some(sa) = from_smol_endpoint(remote) {
+                                    raft_rx_spill.push((sa, data.to_vec()));
+                                }
+                            },
+                        );
+                    }
+                }
+                ClusterAction::InstallShardSnapshot {
+                    target_core,
+                    tablet_id,
+                    raw_snapshot,
+                    s3_key,
+                    s3_etag,
+                } => {
+                    if let Some(tx) = shard_txs.get(target_core) {
+                        let _ = tx.try_send(ShardMsg::InstallSnapshot {
+                            tablet_id,
+                            raw_snapshot,
+                            s3_key,
+                            s3_etag,
+                        });
+                    }
+                }
+                ClusterAction::MarkShardCheckpointed {
+                    target_core,
+                    tablet_id,
+                    lsn,
+                    s3_key,
+                    s3_etag,
+                } => {
+                    if let Some(tx) = shard_txs.get(target_core) {
+                        let _ = tx.try_send(ShardMsg::MarkCheckpointed {
+                            tablet_id,
+                            lsn,
+                            s3_key,
+                            s3_etag,
+                        });
+                    }
+                }
+                _ => {}
             }
         }
     }

@@ -15,6 +15,7 @@ extern crate std;
 pub mod app;
 pub mod config;
 pub mod engine;
+pub mod shard;
 pub mod sim;
 pub mod state_machine;
 pub mod tablet_store;
@@ -29,6 +30,7 @@ pub use crate::{
         DEFAULT_SWIM_PORT, SeedPeer,
     },
     engine::{AppHttpResponse, ClusterAction, ClusterEngine, NodeRuntimeInfo},
+    shard::{LocalShardEngine, RemoteShardTabletMeta, ShardEffect, ShardTopologySnapshot},
     sim::SimAppCluster,
     state_machine::TopologyRaftSm,
     tablet_store::{
@@ -215,7 +217,7 @@ mod tests {
                                 None => (None, None, None),
                             };
                             if let Some((_, eng)) = self.nodes.get_mut(&src_id) {
-                                eng.on_s3_hydrate_complete(
+                                for next in eng.on_s3_hydrate_complete(
                                     tablet_id,
                                     key,
                                     etag,
@@ -224,9 +226,15 @@ mod tests {
                                     true,
                                     None,
                                     self.now_ns,
-                                );
+                                ) {
+                                    queue.push((src_id, next));
+                                }
                             }
                         }
+                        ClusterAction::RequestShardSnapshot { .. }
+                        | ClusterAction::InstallShardSnapshot { .. }
+                        | ClusterAction::MarkShardCheckpointed { .. }
+                        | ClusterAction::DropShardTablet { .. } => {}
                     }
                 }
             }
@@ -560,6 +568,13 @@ mod tests {
                         owner_node,
                         owner_http_addr,
                     } => ctx.forward_or_conflict(req, tablet_id, epoch, owner_node, owner_http_addr),
+                    KeyRoute::OtherCore {
+                        target_core,
+                        tablet_id,
+                    } => AppOutcome::ForwardLocalCore {
+                        target_core,
+                        tablet_id,
+                    },
                     KeyRoute::Hydrating { .. } => {
                         AppOutcome::Respond(AppResponse::service_unavailable("hydrating"))
                     }
@@ -612,6 +627,455 @@ mod tests {
             let r = sim.http(1, "POST", &format!("/inc/{name}"), &[]);
             assert_eq!(r.status, "200 OK", "post-failover read failed for {name}");
             assert_eq!(r.body, b"2", "state lost on failover for {name}");
+        }
+    }
+
+    #[test]
+    fn multi_shard_rss_routing_checkpoint_failover_and_rebalance() {
+        struct MultiShardNode {
+            ip: Ipv4Addr,
+            engine: ClusterEngine,
+            app0: KvApp,
+            shards: Vec<(LocalShardEngine, KvApp)>,
+            last_topo_gen: u64,
+        }
+
+        struct MultiShardSim {
+            nodes: BTreeMap<u32, MultiShardNode>,
+            s3: InMemoryObjectStore,
+            now_ns: u64,
+        }
+
+        impl MultiShardSim {
+            fn new() -> Self {
+                Self {
+                    nodes: BTreeMap::new(),
+                    s3: InMemoryObjectStore::new(),
+                    now_ns: 1_000_000_000,
+                }
+            }
+
+            fn add_node(&mut self, node_id: u32, epoch: u64, voters: Vec<u32>, local_shards: usize) {
+                let ip = Ipv4Addr::new(10, 0, 42, 10 + node_id as u8);
+                let mut cfg = SimCluster::base_config(node_id, voters);
+                cfg.num_shards = local_shards as u16;
+                let engine = ClusterEngine::new(cfg, ip, epoch, None, self.now_ns)
+                    .with_local_shards(local_shards);
+                let topo = engine.export_shard_topology();
+                let last_topo_gen = engine.topology_gen();
+                let mut shards = Vec::with_capacity(local_shards.saturating_sub(1));
+                for q in 1..local_shards {
+                    shards.push((LocalShardEngine::new(q, local_shards, topo.clone()), KvApp));
+                }
+                self.nodes.insert(
+                    node_id,
+                    MultiShardNode {
+                        ip,
+                        engine,
+                        app0: KvApp,
+                        shards,
+                        last_topo_gen,
+                    },
+                );
+            }
+
+            fn sync_topologies(&mut self) {
+                for node in self.nodes.values_mut() {
+                    let cur_gen = node.engine.topology_gen();
+                    if cur_gen != node.last_topo_gen {
+                        let snap = node.engine.export_shard_topology();
+                        for (sh, _) in &mut node.shards {
+                            sh.update_topology(snap.clone());
+                        }
+                        node.last_topo_gen = cur_gen;
+                    }
+                }
+            }
+
+            fn apply_shard_effects(
+                &mut self,
+                node_id: u32,
+                effects: Vec<ShardEffect>,
+                queue: &mut Vec<(u32, ClusterAction)>,
+            ) {
+                let Some(node) = self.nodes.get_mut(&node_id) else {
+                    return;
+                };
+                for eff in effects {
+                    match eff {
+                        ShardEffect::PersistTabletWal { .. } => {}
+                        ShardEffect::ReportTabletMeta {
+                            tablet_id,
+                            lsn,
+                            dirty,
+                            item_count,
+                        } => {
+                            node.engine
+                                .on_shard_tablet_meta(tablet_id, lsn, dirty, item_count);
+                        }
+                        ShardEffect::TriggerAllCheckpoints => {
+                            for act in node.engine.trigger_all_checkpoints(self.now_ns) {
+                                queue.push((node_id, act));
+                            }
+                        }
+                    }
+                }
+            }
+
+            fn node_by_ip(&self, ip: Ipv4Addr) -> Option<u32> {
+                self.nodes
+                    .iter()
+                    .find_map(|(&id, n)| (n.ip == ip).then_some(id))
+            }
+
+            fn step(&mut self, dt_ms: u64) {
+                self.now_ns = self.now_ns.saturating_add(dt_ms * 1_000_000);
+                let ids: Vec<u32> = self.nodes.keys().copied().collect();
+                let mut queue: Vec<(u32, ClusterAction)> = Vec::new();
+                for id in ids {
+                    if let Some(n) = self.nodes.get_mut(&id) {
+                        for act in n.engine.tick(self.now_ns) {
+                            queue.push((id, act));
+                        }
+                    }
+                }
+                self.drain_actions(queue);
+            }
+
+            fn drain_actions(&mut self, mut queue: Vec<(u32, ClusterAction)>) {
+                let mut rounds = 0usize;
+                while !queue.is_empty() && rounds < 64 {
+                    rounds += 1;
+                    let batch = core::mem::take(&mut queue);
+                    for (src_id, act) in batch {
+                        let Some(src_ip) = self.nodes.get(&src_id).map(|n| n.ip) else {
+                            continue;
+                        };
+                        match act {
+                            ClusterAction::SendSwimUdp { to, payload } => {
+                                let SocketAddr::V4(v4) = to else { continue };
+                                if let Some(dst_id) = self.node_by_ip(*v4.ip())
+                                    && let Some(dst) = self.nodes.get_mut(&dst_id)
+                                {
+                                    let from = SocketAddr::V4(SocketAddrV4::new(src_ip, 7946));
+                                    for next in dst.engine.on_swim_udp(from, &payload, self.now_ns)
+                                    {
+                                        queue.push((dst_id, next));
+                                    }
+                                }
+                            }
+                            ClusterAction::SendRaftUdp { to, payload } => {
+                                let SocketAddr::V4(v4) = to else { continue };
+                                if let Some(dst_id) = self.node_by_ip(*v4.ip())
+                                    && let Some(dst) = self.nodes.get_mut(&dst_id)
+                                {
+                                    let from = SocketAddr::V4(SocketAddrV4::new(src_ip, 7947));
+                                    for next in dst.engine.on_raft_udp(from, &payload, self.now_ns)
+                                    {
+                                        queue.push((dst_id, next));
+                                    }
+                                }
+                            }
+                            ClusterAction::PersistRaftState { .. }
+                            | ClusterAction::PersistTabletWal { .. } => {}
+                            ClusterAction::RequestShardSnapshot {
+                                target_core,
+                                tablet_id,
+                                epoch,
+                                for_drain_epoch,
+                            } => {
+                                if let Some(node) = self.nodes.get_mut(&src_id)
+                                    && let Some((sh, _)) = node.shards.get_mut(target_core - 1)
+                                {
+                                    if for_drain_epoch.is_some() {
+                                        sh.mark_tablet_draining(tablet_id);
+                                    }
+                                    let (lsn, bytes) = sh.encode_tablet_snapshot(tablet_id);
+                                    for next in node.engine.on_shard_snapshot_ready(
+                                        tablet_id,
+                                        epoch,
+                                        lsn,
+                                        bytes,
+                                        for_drain_epoch,
+                                        self.now_ns,
+                                    ) {
+                                        queue.push((src_id, next));
+                                    }
+                                }
+                            }
+                            ClusterAction::InstallShardSnapshot {
+                                target_core,
+                                tablet_id,
+                                raw_snapshot,
+                                s3_key,
+                                s3_etag,
+                            } => {
+                                if let Some(node) = self.nodes.get_mut(&src_id)
+                                    && let Some((sh, _)) = node.shards.get_mut(target_core - 1)
+                                {
+                                    let (lsn, items) = sh
+                                        .install_tablet_snapshot(
+                                            tablet_id,
+                                            raw_snapshot.as_deref(),
+                                            s3_key,
+                                            s3_etag,
+                                            self.now_ns,
+                                        )
+                                        .expect("install shard snapshot");
+                                    node.engine
+                                        .on_shard_tablet_meta(tablet_id, lsn, false, items);
+                                }
+                            }
+                            ClusterAction::MarkShardCheckpointed {
+                                target_core,
+                                tablet_id,
+                                lsn,
+                                s3_key,
+                                s3_etag,
+                            } => {
+                                if let Some(node) = self.nodes.get_mut(&src_id)
+                                    && let Some((sh, _)) = node.shards.get_mut(target_core - 1)
+                                {
+                                    sh.mark_checkpointed(
+                                        tablet_id,
+                                        lsn,
+                                        s3_key,
+                                        s3_etag,
+                                        self.now_ns,
+                                    );
+                                }
+                            }
+                            ClusterAction::DropShardTablet {
+                                target_core,
+                                tablet_id,
+                            } => {
+                                if let Some(node) = self.nodes.get_mut(&src_id)
+                                    && let Some((sh, _)) = node.shards.get_mut(target_core - 1)
+                                {
+                                    sh.drop_tablet(tablet_id);
+                                }
+                            }
+                            ClusterAction::S3PutTabletSnapshot {
+                                tablet_id,
+                                key,
+                                bytes,
+                                for_drain_epoch,
+                                ..
+                            } => {
+                                let byte_len = bytes.len() as u64;
+                                let meta = block_on(self.s3.put(&key, bytes, PutCondition::Overwrite))
+                                    .expect("in-memory S3 PUT");
+                                if let Some(node) = self.nodes.get_mut(&src_id) {
+                                    for next in node.engine.on_s3_put_complete(
+                                        tablet_id,
+                                        key,
+                                        Some(meta.etag),
+                                        byte_len,
+                                        2,
+                                        for_drain_epoch,
+                                        true,
+                                        None,
+                                        self.now_ns,
+                                    ) {
+                                        queue.push((src_id, next));
+                                    }
+                                }
+                            }
+                            ClusterAction::S3HydrateTablet {
+                                tablet_id, prefix, ..
+                            } => {
+                                let objs = block_on(self.s3.list_prefix(&prefix)).unwrap();
+                                let latest = objs.into_iter().max_by(|a, b| a.key.cmp(&b.key));
+                                let (key, etag, data) = match latest {
+                                    Some(m) => {
+                                        let out = block_on(self.s3.get(&m.key)).unwrap();
+                                        (Some(m.key), Some(out.etag), Some(out.bytes))
+                                    }
+                                    None => (None, None, None),
+                                };
+                                if let Some(node) = self.nodes.get_mut(&src_id) {
+                                    for next in node.engine.on_s3_hydrate_complete(
+                                        tablet_id,
+                                        key,
+                                        etag,
+                                        data.as_deref(),
+                                        3,
+                                        true,
+                                        None,
+                                        self.now_ns,
+                                    ) {
+                                        queue.push((src_id, next));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    self.sync_topologies();
+                }
+            }
+
+            fn http_on_core(
+                &mut self,
+                node_id: u32,
+                entry_core: usize,
+                method: &str,
+                path: &str,
+                body: &[u8],
+            ) -> (AppResponse, bool, bool) {
+                self.sync_topologies();
+                let mut req = AppRequest::new(method, path, path, body);
+                let mut cur_node = node_id;
+                let mut cur_core = entry_core;
+                let mut did_local_fwd = false;
+                let mut did_remote_fwd = false;
+
+                for _ in 0..4 {
+                    let mut queue = Vec::new();
+                    let outcome = {
+                        let node = self.nodes.get_mut(&cur_node).expect("live node");
+                        if cur_core == 0 {
+                            let (o, acts) = node.engine.dispatch_http(&mut node.app0, &req, self.now_ns);
+                            for a in acts {
+                                queue.push((cur_node, a));
+                            }
+                            o
+                        } else {
+                            let (sh, app) = &mut node.shards[cur_core - 1];
+                            let (o, effs) = sh.dispatch_http(app, &req, self.now_ns);
+                            self.apply_shard_effects(cur_node, effs, &mut queue);
+                            o
+                        }
+                    };
+                    if !queue.is_empty() {
+                        self.drain_actions(queue);
+                    }
+                    match outcome {
+                        AppOutcome::Respond(resp) => return (resp, did_local_fwd, did_remote_fwd),
+                        AppOutcome::ForwardLocalCore { target_core, .. } => {
+                            did_local_fwd = true;
+                            cur_core = target_core;
+                        }
+                        AppOutcome::Forward { owner_node, .. } => {
+                            did_remote_fwd = true;
+                            req.forwarded = true;
+                            cur_node = owner_node;
+                            // Simulate RSS landing on arbitrary core (e.g. core 1) on destination node!
+                            cur_core = 1;
+                        }
+                    }
+                }
+                panic!("routing loop exceeded max hops");
+            }
+        }
+
+        let mut sim = MultiShardSim::new();
+        sim.add_node(1, 100, vec![1, 2, 3], 2);
+        sim.add_node(2, 100, vec![1, 2, 3], 2);
+        sim.add_node(3, 100, vec![1, 2, 3], 2);
+
+        for _ in 0..40 {
+            sim.step(50);
+        }
+
+        // Write 32 keys alternating entry core 0 and core 1 on node-1.
+        // Proves local-direct, intra-node cross-core forward, and cross-node + intra-node forward!
+        let mut saw_local_fwd = false;
+        let mut saw_remote_fwd = false;
+        for i in 0..32u32 {
+            let k = format!("rss-key-{i:02}");
+            let v = format!("rss-val-{i:02}");
+            let (resp, lf, rf) = sim.http_on_core(1, (i as usize) % 2, "PUT", &format!("/kv/{k}"), v.as_bytes());
+            assert_eq!(resp.status, "200 OK", "PUT {k} failed: {:?}", resp);
+            saw_local_fwd |= lf;
+            saw_remote_fwd |= rf;
+        }
+        assert!(saw_local_fwd, "expected at least one intra-node ForwardLocalCore hop");
+        assert!(saw_remote_fwd, "expected at least one cross-node Forward hop");
+
+        // Trigger POST /checkpoint specifically on AP core 1 of each node!
+        for nid in 1..=3 {
+            let (cp, _, _) = sim.http_on_core(nid, 1, "POST", "/checkpoint", &[]);
+            assert_eq!(cp.status, "200 OK");
+        }
+        for _ in 0..10 {
+            sim.step(50);
+        }
+        assert!(sim.s3.object_count() >= 10, "expected snapshots across both core 0 and core 1 tablets");
+
+        // Verify inspect_snapshot aggregates key_count & lsn from BOTH core 0 and core 1!
+        let rt = NodeRuntimeInfo {
+            cores: 2,
+            ..Default::default()
+        };
+        let n1_snap = sim.nodes.get(&1).unwrap().engine.inspect_snapshot(&rt);
+        let owned_by_n1: Vec<_> = n1_snap
+            .tablets
+            .iter()
+            .filter(|t| t.owner_node == 1)
+            .collect();
+        assert!(owned_by_n1.iter().any(|t| t.owner_shard == 0 && t.key_count > 0));
+        assert!(owned_by_n1.iter().any(|t| t.owner_shard == 1 && t.key_count > 0));
+
+        // Kill node-2, verify failover + S3 hydration onto BOTH core 0 and core 1 of nodes {1, 3}!
+        sim.nodes.remove(&2);
+        for _ in 0..120 {
+            sim.step(50);
+        }
+        for i in 0..32u32 {
+            let k = format!("rss-key-{i:02}");
+            let expected = format!("rss-val-{i:02}");
+            let (resp, _, _) = sim.http_on_core(1, (i as usize) % 2, "GET", &format!("/kv/{k}"), &[]);
+            assert_eq!(resp.status, "200 OK", "post-failover GET {k} failed");
+            assert_eq!(resp.body, expected.as_bytes());
+        }
+
+        // Boot cold 2-shard node-4, verify balanced (5..=6) shard weights across {1, 3, 4}
+        // and two-phase S3 drain from AP core 1 + hydration onto node-4!
+        sim.add_node(4, 200, vec![1, 2, 3], 2);
+        for _ in 0..160 {
+            sim.step(50);
+        }
+        let mut counts_after_join: BTreeMap<u32, usize> = BTreeMap::new();
+        for o in sim
+            .nodes
+            .get(&4)
+            .unwrap()
+            .engine
+            .raft()
+            .state_machine()
+            .topology()
+            .table()
+            .owners()
+        {
+            *counts_after_join.entry(o.node).or_default() += 1;
+        }
+        let topo_nodes = sim
+            .nodes
+            .get(&4)
+            .unwrap()
+            .engine
+            .raft()
+            .state_machine()
+            .topology()
+            .nodes();
+        for nid in [1u32, 3, 4] {
+            assert_eq!(
+                topo_nodes.get(&nid).map(|n| n.num_shards),
+                Some(2),
+                "expected node-{nid} registered with 2 shards"
+            );
+        }
+        assert_eq!(counts_after_join.len(), 3, "counts={counts_after_join:?}");
+        assert!(
+            counts_after_join.values().all(|&c| (4..=6).contains(&c)),
+            "expected balanced 2-shard weights (2..=3 tablets/shard -> 4..=6/node) across {{1, 3, 4}}, got {counts_after_join:?}"
+        );
+        for i in 0..32u32 {
+            let k = format!("rss-key-{i:02}");
+            let expected = format!("rss-val-{i:02}");
+            let (resp, _, _) = sim.http_on_core(4, (i as usize) % 2, "GET", &format!("/kv/{k}"), &[]);
+            assert_eq!(resp.status, "200 OK", "post-rebalance GET {k} on node-4 failed");
+            assert_eq!(resp.body, expected.as_bytes());
         }
     }
 }

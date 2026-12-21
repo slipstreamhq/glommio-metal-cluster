@@ -34,7 +34,7 @@ glommio-metal-cluster-core = { path = "../cluster-core", default-features = fals
 glommio-metal-ticker-app   = { path = "../ticker-app", default-features = false }
 glommio-metal-drivers      = { git = "https://github.com/slipstreamhq/glommio-metal-drivers.git", rev = "539a10e", features = ["runtime"] }
 glommio-metal-hal          = { git = "https://github.com/slipstreamhq/glommio-metal-hal.git", rev = "9376a62", default-features = false, features = ["alloc"] }
-glommio-metal-net          = { git = "https://github.com/slipstreamhq/glommio-metal-net.git", rev = "fe6b245", features = ["metal-net", "http", "http-client", "aws-s3"] }
+glommio-metal-net          = { git = "https://github.com/slipstreamhq/glommio-metal-net.git", rev = "34d92dd", features = ["metal-net", "http", "http-client", "aws-s3"] }
 glommio-metal-runtime      = { git = "https://github.com/slipstreamhq/glommio-metal-runtime.git", rev = "60420c8", features = ["shardheap"] }
 journal-core               = { git = "https://github.com/slipstreamhq/journal-core.git", rev = "1a9ab33", default-features = false }
 # Force pure-software SHA-1/SHA-2 crates on UEFI/bare-metal `-sse` targets so

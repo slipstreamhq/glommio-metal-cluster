@@ -30,6 +30,7 @@ use tablet_topology::{RouteEpoch, TabletId, TopologyCommand, TopologyEffect};
 use crate::{
     app::{AppContext, AppOutcome, AppRequest, KvApp, MetalApp},
     config::ClusterBootConfig,
+    shard::{RemoteShardTabletMeta, ShardTopologySnapshot},
     state_machine::TopologyRaftSm,
     tablet_store::{
         KvPartition, PartitionState, TabletStore, tablet_snapshot_key, tablet_snapshot_prefix,
@@ -130,6 +131,54 @@ pub enum ClusterAction {
         /// S3 key prefix (`clusters/<name>/tablets/tablet-<id>/`).
         prefix: String,
     },
+    /// Request a CRC32C tablet snapshot from sibling RSS core `target_core`
+    /// (`1..local_shards`) for periodic S3 checkpointing or Phase 1 migration drain.
+    RequestShardSnapshot {
+        /// Owning local core / RSS shard index (`>= 1`).
+        target_core: usize,
+        /// Virtual tablet ID to snapshot.
+        tablet_id: u32,
+        /// Ownership or drain fencing epoch.
+        epoch: u64,
+        /// If `Some(drain_epoch)`, completing this snapshot + S3 PUT unblocks Phase 1 drain.
+        for_drain_epoch: Option<u64>,
+    },
+    /// Install an S3-hydrated snapshot (or empty-tablet hydration completion)
+    /// onto sibling RSS core `target_core` (`>= 1`).
+    InstallShardSnapshot {
+        /// Owning local core / RSS shard index (`>= 1`).
+        target_core: usize,
+        /// Virtual tablet ID.
+        tablet_id: u32,
+        /// Raw CRC32C-framed `journal-core` snapshot bytes (`None` if no prior S3 snapshot).
+        raw_snapshot: Option<Vec<u8>>,
+        /// Source S3 snapshot key, if any.
+        s3_key: Option<String>,
+        /// Normalized ETag of `s3_key`, if any.
+        s3_etag: Option<String>,
+    },
+    /// Notify sibling RSS core `target_core` (`>= 1`) that `tablet_id` has been
+    /// durably checkpointed to S3 through `lsn`.
+    MarkShardCheckpointed {
+        /// Owning local core / RSS shard index (`>= 1`).
+        target_core: usize,
+        /// Virtual tablet ID.
+        tablet_id: u32,
+        /// Tablet LSN covered by the completed S3 PUT.
+        lsn: u64,
+        /// Uploaded S3 object key.
+        s3_key: Option<String>,
+        /// Normalized ETag returned by S3.
+        s3_etag: Option<String>,
+    },
+    /// Drop local state for `tablet_id` on sibling RSS core `target_core`
+    /// (`>= 1`) after migration commits onto another node.
+    DropShardTablet {
+        /// Previous local core / RSS shard index (`>= 1`).
+        target_core: usize,
+        /// Virtual tablet ID to drop.
+        tablet_id: u32,
+    },
 }
 
 /// Outcome of handling an application data-plane HTTP request (`GET/PUT /kv/<key>`).
@@ -173,6 +222,10 @@ pub struct ClusterEngine<P: PartitionState = KvPartition> {
     swim: SwimMembership<u32, PeerMeta>,
     raft: RaftNode<TopologyRaftSm, u32>,
     store: TabletStore<P>,
+    local_shards: usize,
+    remote_shard_meta: BTreeMap<u32, RemoteShardTabletMeta>,
+    s3_put_lsns: BTreeMap<u32, u64>,
+    topology_gen: u64,
     peer_raft_addrs: BTreeMap<u32, SocketAddr>,
     peer_swim_addrs: BTreeMap<u32, SocketAddr>,
     peer_metas: BTreeMap<u32, PeerMeta>,
@@ -319,6 +372,10 @@ impl<P: PartitionState> ClusterEngine<P> {
             swim,
             raft,
             store: TabletStore::new(),
+            local_shards: 1,
+            remote_shard_meta: BTreeMap::new(),
+            s3_put_lsns: BTreeMap::new(),
+            topology_gen: 1,
             peer_raft_addrs,
             peer_swim_addrs,
             peer_metas,
@@ -385,6 +442,198 @@ impl<P: PartitionState> ClusterEngine<P> {
     #[must_use]
     pub const fn store(&self) -> &TabletStore<P> {
         &self.store
+    }
+
+    /// Configures the number of local RSS data-plane shards (`Q >= 1`) hosted
+    /// on this node (`Core 0` + AP cores `1..Q-1`).
+    #[must_use]
+    pub fn with_local_shards(mut self, local_shards: usize) -> Self {
+        self.local_shards = local_shards.max(1);
+        self.topology_gen = self.topology_gen.saturating_add(1);
+        self
+    }
+
+    /// Number of local RSS data-plane shards (`>= 1`) hosted on this node.
+    #[inline]
+    #[must_use]
+    pub const fn local_shards(&self) -> usize {
+        self.local_shards
+    }
+
+    /// Deterministic local core index (`0..local_shards`) owning `tablet_id`
+    /// whenever this node owns `tablet_id`.
+    #[inline]
+    #[must_use]
+    pub const fn core_for_tablet(&self, tablet_id: u32) -> usize {
+        (tablet_id as usize) % self.local_shards
+    }
+
+    /// Monotonic generation bumped whenever cluster topology, leadership, peer
+    /// addresses, draining set, or hydrating set changes.
+    #[inline]
+    #[must_use]
+    pub const fn topology_gen(&self) -> u64 {
+        self.topology_gen
+    }
+
+    /// Returns `true` if locally owned `tablet_id` is currently hydrating from S3.
+    #[inline]
+    #[must_use]
+    pub(crate) fn is_tablet_hydrating(&self, tablet_id: u32) -> bool {
+        if self.core_for_tablet(tablet_id) == 0 {
+            self.store
+                .get_tablet(tablet_id)
+                .is_some_and(|t| t.hydrating)
+        } else {
+            self.remote_shard_meta
+                .get(&tablet_id)
+                .is_some_and(|m| m.hydrating)
+        }
+    }
+
+    /// Builds an immutable [`ShardTopologySnapshot`] reflecting the latest
+    /// Raft-committed routing table, draining/hydrating fences, and peer HTTP
+    /// endpoints for broadcast to sibling AP RSS cores (`1..local_shards`).
+    #[must_use]
+    pub fn export_shard_topology(&self) -> ShardTopologySnapshot {
+        let topo = self.raft.state_machine().topology();
+        let table = topo.table().clone();
+        let mut draining_tablets = BTreeSet::new();
+        for &tid in topo.draining().keys() {
+            draining_tablets.insert(tid.as_u32());
+        }
+        let mut hydrating_tablets = BTreeSet::new();
+        for (tid, data) in self.store.iter() {
+            if data.hydrating {
+                hydrating_tablets.insert(tid);
+            }
+        }
+        for (&tid, meta) in &self.remote_shard_meta {
+            if meta.hydrating {
+                hydrating_tablets.insert(tid);
+            }
+        }
+        let mut peer_http_addrs = BTreeMap::new();
+        peer_http_addrs.insert(
+            self.node_id,
+            SocketAddr::V4(SocketAddrV4::new(self.local_ip, self.config.app_port)),
+        );
+        for &pid in self.peer_swim_addrs.keys() {
+            if let Some(addr) = self.peer_http_addr(pid) {
+                peer_http_addrs.insert(pid, addr);
+            }
+        }
+        ShardTopologySnapshot {
+            generation: self.topology_gen,
+            cluster_name: self.config.cluster_name.clone(),
+            node_id: self.node_id,
+            az: self.config.az.clone(),
+            local_ip: self.local_ip,
+            raft_role: self.raft_role_str(),
+            is_leader: self.raft.is_leader(),
+            table,
+            draining_tablets,
+            hydrating_tablets,
+            peer_http_addrs,
+            s3_enabled: self.config.s3_enabled(),
+        }
+    }
+
+    /// Updates Core 0's cached durability and telemetry metadata for a virtual
+    /// tablet hosted on a sibling AP RSS core (`core_for_tablet(tablet_id) >= 1`).
+    pub fn on_shard_tablet_meta(
+        &mut self,
+        tablet_id: u32,
+        lsn: u64,
+        dirty: bool,
+        item_count: u64,
+    ) {
+        if self.core_for_tablet(tablet_id) == 0 {
+            return;
+        }
+        let meta = self.remote_shard_meta.entry(tablet_id).or_default();
+        if lsn >= meta.lsn {
+            meta.lsn = lsn;
+            meta.item_count = item_count;
+            if dirty {
+                meta.dirty = true;
+            }
+        }
+    }
+
+    /// Receives a CRC32C tablet snapshot produced by a sibling AP RSS core in
+    /// response to [`ClusterAction::RequestShardSnapshot`] and emits the
+    /// corresponding [`ClusterAction::S3PutTabletSnapshot`].
+    pub fn on_shard_snapshot_ready(
+        &mut self,
+        tablet_id: u32,
+        epoch: u64,
+        lsn: u64,
+        bytes: Vec<u8>,
+        for_drain_epoch: Option<u64>,
+        now_ns: u64,
+    ) -> Vec<ClusterAction> {
+        let mut out = Vec::new();
+        if !self.config.s3_enabled() {
+            if for_drain_epoch.is_some() || !self.drains_in_flight.contains_key(&tablet_id) {
+                self.s3_puts_in_flight.remove(&tablet_id);
+            }
+            return out;
+        }
+        if let Some(drain_ep) = for_drain_epoch {
+            let active_drain = self
+                .raft
+                .state_machine()
+                .topology()
+                .migration(TabletId(tablet_id))
+                .is_some_and(|m| m.drain_epoch.as_u64() == drain_ep);
+            if !active_drain {
+                self.s3_puts_in_flight.remove(&tablet_id);
+                return out;
+            }
+        } else if self.drains_in_flight.contains_key(&tablet_id) {
+            // A Phase 1 drain snapshot for this tablet is already supersedes this periodic upload.
+            return out;
+        }
+
+        let key = tablet_snapshot_key(&self.config.cluster_name, tablet_id, epoch, lsn);
+        self.s3_puts_in_flight.insert(tablet_id);
+        self.s3_put_lsns.insert(tablet_id, lsn);
+        if let Some(drain_ep) = for_drain_epoch {
+            self.drains_in_flight.insert(
+                tablet_id,
+                DrainInFlight {
+                    drain_epoch: drain_ep,
+                    started_ns: now_ns,
+                    s3_uploaded: false,
+                    s3_key: key.clone(),
+                },
+            );
+        } else {
+            self.remote_shard_meta
+                .entry(tablet_id)
+                .or_default()
+                .last_checkpoint_ns = now_ns;
+        }
+        out.push(ClusterAction::S3PutTabletSnapshot {
+            tablet_id,
+            epoch,
+            lsn,
+            key,
+            bytes,
+            for_drain_epoch,
+        });
+        out
+    }
+
+    /// Triggers immediate S3 checkpoints across all dirty locally owned tablets
+    /// on Core 0 and all sibling AP RSS cores (`1..local_shards`).
+    pub fn trigger_all_checkpoints(&mut self, now_ns: u64) -> Vec<ClusterAction> {
+        let mut out = Vec::new();
+        if self.config.s3_enabled() {
+            self.force_s3_checkpoints(now_ns, &mut out);
+        }
+        out
     }
 
     /// Mutable access to the local [`TabletStore`].
@@ -825,7 +1074,10 @@ impl<P: PartitionState> ClusterEngine<P> {
         now_ns: u64,
     ) -> Vec<ClusterAction> {
         let mut out = Vec::new();
-        self.s3_puts_in_flight.remove(&tablet_id);
+        let uploaded_lsn = self.s3_put_lsns.remove(&tablet_id);
+        if for_drain_epoch.is_some() || !self.drains_in_flight.contains_key(&tablet_id) {
+            self.s3_puts_in_flight.remove(&tablet_id);
+        }
         self.record_s3_op(S3ActivityInspect {
             seq: 0,
             uptime_ms: now_ns / 1_000_000,
@@ -840,20 +1092,31 @@ impl<P: PartitionState> ClusterEngine<P> {
         });
 
         if ok {
-            if let Some(t) = self.store.get_tablet(tablet_id)
-                && t.lsn > 0
-            {
+            let target_core = self.core_for_tablet(tablet_id);
+            if target_core == 0 {
                 let tm = self.store.tablet_mut(tablet_id);
-                tm.dirty = false;
+                if uploaded_lsn.is_none_or(|lsn| tm.lsn <= lsn) {
+                    tm.dirty = false;
+                }
                 tm.last_checkpoint_ns = now_ns;
                 tm.last_s3_key = Some(key.clone());
                 tm.last_s3_etag = etag;
             } else {
-                let tm = self.store.tablet_mut(tablet_id);
-                tm.dirty = false;
-                tm.last_checkpoint_ns = now_ns;
-                tm.last_s3_key = Some(key.clone());
-                tm.last_s3_etag = etag;
+                let meta = self.remote_shard_meta.entry(tablet_id).or_default();
+                let lsn_covered = uploaded_lsn.unwrap_or(meta.lsn);
+                if meta.lsn <= lsn_covered {
+                    meta.dirty = false;
+                }
+                meta.last_checkpoint_ns = now_ns;
+                meta.last_s3_key = Some(key.clone());
+                meta.last_s3_etag = etag.clone();
+                out.push(ClusterAction::MarkShardCheckpointed {
+                    target_core,
+                    tablet_id,
+                    lsn: lsn_covered,
+                    s3_key: Some(key.clone()),
+                    s3_etag: etag,
+                });
             }
             self.push_event(
                 now_ns,
@@ -894,7 +1157,9 @@ impl<P: PartitionState> ClusterEngine<P> {
         out
     }
 
-    /// Reports completion of an asynchronous [`ClusterAction::S3HydrateTablet`].
+    /// Reports completion of an asynchronous [`ClusterAction::S3HydrateTablet`],
+    /// returning any shard-install actions required when the hydrated tablet is
+    /// hosted on a sibling AP RSS core (`1..local_shards`).
     #[allow(clippy::too_many_arguments)]
     pub fn on_s3_hydrate_complete(
         &mut self,
@@ -906,7 +1171,8 @@ impl<P: PartitionState> ClusterEngine<P> {
         ok: bool,
         error: Option<String>,
         now_ns: u64,
-    ) {
+    ) -> Vec<ClusterAction> {
+        let mut out = Vec::new();
         self.s3_hydrates_in_flight.remove(&tablet_id);
         let op_key = key
             .clone()
@@ -930,58 +1196,117 @@ impl<P: PartitionState> ClusterEngine<P> {
             error: error.clone(),
         });
 
-        if ok {
-            match snapshot_bytes {
-                Some(raw) => match self
-                    .store
-                    .install_tablet_snapshot(tablet_id, raw, key, etag, now_ns)
-                {
-                    Ok(lsn) => {
-                        let keys = self
-                            .store
-                            .get_tablet(tablet_id)
-                            .map_or(0, |t| t.state.item_count());
-                        self.push_event(
-                            now_ns,
-                            "s3",
-                            format!(
-                                "hydrated tablet-{tablet_id} from {op_key} ({keys} keys, lsn={lsn}, {latency_ms} ms)"
-                            ),
-                        );
-                    }
-                    Err(err) => {
+        let target_core = self.core_for_tablet(tablet_id);
+        if target_core == 0 {
+            if ok {
+                match snapshot_bytes {
+                    Some(raw) => match self
+                        .store
+                        .install_tablet_snapshot(tablet_id, raw, key, etag, now_ns)
+                    {
+                        Ok(lsn) => {
+                            let keys = self
+                                .store
+                                .get_tablet(tablet_id)
+                                .map_or(0, |t| t.state.item_count());
+                            self.push_event(
+                                now_ns,
+                                "s3",
+                                format!(
+                                    "hydrated tablet-{tablet_id} from {op_key} ({keys} keys, lsn={lsn}, {latency_ms} ms)"
+                                ),
+                            );
+                        }
+                        Err(err) => {
+                            let t = self.store.tablet_mut(tablet_id);
+                            t.hydrating = false;
+                            self.push_event(
+                                now_ns,
+                                "s3",
+                                format!("tablet-{tablet_id} snapshot decode error: {err}"),
+                            );
+                        }
+                    },
+                    None => {
                         let t = self.store.tablet_mut(tablet_id);
                         t.hydrating = false;
+                        t.last_checkpoint_ns = now_ns;
                         self.push_event(
                             now_ns,
                             "s3",
-                            format!("tablet-{tablet_id} snapshot decode error: {err}"),
+                            format!("tablet-{tablet_id} active (no prior S3 snapshot)"),
                         );
                     }
-                },
-                None => {
-                    let t = self.store.tablet_mut(tablet_id);
-                    t.hydrating = false;
-                    t.last_checkpoint_ns = now_ns;
+                }
+            } else {
+                let t = self.store.tablet_mut(tablet_id);
+                t.hydrating = false;
+                self.push_event(
+                    now_ns,
+                    "s3",
+                    format!(
+                        "hydrate tablet-{tablet_id} failed: {}",
+                        error.as_deref().unwrap_or("unknown")
+                    ),
+                );
+            }
+        } else {
+            let meta = self.remote_shard_meta.entry(tablet_id).or_default();
+            meta.hydrating = false;
+            meta.last_checkpoint_ns = now_ns;
+            if ok {
+                if let Some(raw) = snapshot_bytes {
+                    meta.dirty = false;
+                    meta.last_s3_key = key.clone();
+                    meta.last_s3_etag = etag.clone();
                     self.push_event(
                         now_ns,
                         "s3",
-                        format!("tablet-{tablet_id} active (no prior S3 snapshot)"),
+                        format!(
+                            "hydrated tablet-{tablet_id} (core-{target_core}) from {op_key} ({bytes_len} B, {latency_ms} ms)"
+                        ),
                     );
+                    out.push(ClusterAction::InstallShardSnapshot {
+                        target_core,
+                        tablet_id,
+                        raw_snapshot: Some(raw.to_vec()),
+                        s3_key: key,
+                        s3_etag: etag,
+                    });
+                } else {
+                    self.push_event(
+                        now_ns,
+                        "s3",
+                        format!("tablet-{tablet_id} (core-{target_core}) active (no prior S3 snapshot)"),
+                    );
+                    out.push(ClusterAction::InstallShardSnapshot {
+                        target_core,
+                        tablet_id,
+                        raw_snapshot: None,
+                        s3_key: None,
+                        s3_etag: None,
+                    });
                 }
+            } else {
+                self.push_event(
+                    now_ns,
+                    "s3",
+                    format!(
+                        "hydrate tablet-{tablet_id} (core-{target_core}) failed: {}",
+                        error.as_deref().unwrap_or("unknown")
+                    ),
+                );
+                out.push(ClusterAction::InstallShardSnapshot {
+                    target_core,
+                    tablet_id,
+                    raw_snapshot: None,
+                    s3_key: None,
+                    s3_etag: None,
+                });
             }
-        } else {
-            let t = self.store.tablet_mut(tablet_id);
-            t.hydrating = false;
-            self.push_event(
-                now_ns,
-                "s3",
-                format!(
-                    "hydrate tablet-{tablet_id} failed: {}",
-                    error.as_deref().unwrap_or("unknown")
-                ),
-            );
         }
+        self.topology_gen = self.topology_gen.saturating_add(1);
+        out
     }
 
     /// Evaluates an incoming HTTP path against the configured [`glommio_cluster_inspect::AdminConfig`]
@@ -1077,25 +1402,54 @@ impl<P: PartitionState> ClusterEngine<P> {
         for (idx, owner) in topo.table().owners().iter().enumerate() {
             let tid = idx as u32;
             let draining = topo.migration(TabletId(tid));
-            let local_data = self.store.get_tablet(tid);
+            let target_core = self.core_for_tablet(tid);
+            let (hydrating, key_count, lsn, last_s3_key, last_s3_etag) =
+                if owner.node == self.node_id && target_core != 0 {
+                    match self.remote_shard_meta.get(&tid) {
+                        Some(m) => (
+                            m.hydrating,
+                            m.item_count,
+                            m.lsn,
+                            m.last_s3_key.clone(),
+                            m.last_s3_etag.clone(),
+                        ),
+                        None => (false, 0, 0, None, None),
+                    }
+                } else {
+                    match self.store.get_tablet(tid) {
+                        Some(d) => (
+                            d.hydrating,
+                            d.state.item_count(),
+                            d.lsn,
+                            d.last_s3_key.clone(),
+                            d.last_s3_etag.clone(),
+                        ),
+                        None => (false, 0, 0, None, None),
+                    }
+                };
             let state = if draining.is_some() {
                 "Draining"
-            } else if owner.node == self.node_id && local_data.is_some_and(|d| d.hydrating) {
+            } else if owner.node == self.node_id && hydrating {
                 "Hydrating"
             } else {
                 "Active"
             };
+            let owner_shard = if owner.node == self.node_id {
+                target_core as u16
+            } else {
+                owner.shard
+            };
             tablets.push(TabletInspect {
                 tablet_id: tid,
                 owner_node: owner.node,
-                owner_shard: owner.shard,
+                owner_shard,
                 epoch: owner.epoch.as_u64(),
                 state: String::from(state),
                 migrating_to: draining.map(|m| m.to_node),
-                key_count: local_data.map_or(0, |d| d.state.item_count()),
-                lsn: local_data.map_or(0, |d| d.lsn),
-                last_s3_key: local_data.and_then(|d| d.last_s3_key.clone()),
-                last_s3_etag: local_data.and_then(|d| d.last_s3_etag.clone()),
+                key_count,
+                lsn,
+                last_s3_key,
+                last_s3_etag,
             });
         }
 
@@ -1151,8 +1505,13 @@ impl<P: PartitionState> ClusterEngine<P> {
         if rec.node_id == self.node_id {
             return;
         }
-        self.peer_swim_addrs.insert(rec.node_id, rec.addr);
-        self.peer_metas.insert(rec.node_id, rec.meta);
+        let prev_swim = self.peer_swim_addrs.insert(rec.node_id, rec.addr);
+        let prev_meta = self.peer_metas.insert(rec.node_id, rec.meta);
+        if prev_swim != Some(rec.addr)
+            || prev_meta.map(|m| m.app_port) != Some(rec.meta.app_port)
+        {
+            self.topology_gen = self.topology_gen.saturating_add(1);
+        }
         if let SocketAddr::V4(v4) = rec.addr {
             let raft_port = if rec.meta.raft_port > 0 {
                 rec.meta.raft_port
@@ -1246,8 +1605,28 @@ impl<P: PartitionState> ClusterEngine<P> {
             }
         }
 
-        // 2. Register any reachable SWIM peer not yet active in topology, and promote
+        // 2. Keep the leader's own shard weight up to date, register any reachable
+        // SWIM peer not yet active (or whose shard weight changed), and promote
         // caught-up non-voting learners to voters.
+        let own_shards = self.local_meta.num_shards.max(1);
+        let own_needs_reg = self
+            .raft
+            .state_machine()
+            .topology()
+            .nodes()
+            .get(&self.node_id)
+            .is_none_or(|n| !n.active || n.num_shards != own_shards);
+        if own_needs_reg
+            && let Ok((_, actions)) = self.raft.propose(
+                TopologyCommand::RegisterNode {
+                    node_id: self.node_id,
+                    num_shards: own_shards,
+                },
+                raft_now,
+            )
+        {
+            self.process_raft_actions(actions, now_ns, out);
+        }
         let alive_peers: Vec<(u32, u16)> = self
             .swim
             .reachable_peers()
@@ -1261,7 +1640,7 @@ impl<P: PartitionState> ClusterEngine<P> {
                 .topology()
                 .nodes()
                 .get(&nid)
-                .is_none_or(|n| !n.active);
+                .is_none_or(|n| !n.active || n.num_shards != shards);
             if needs_reg {
                 self.admit_joining_node(nid, shards, now_ns, out);
             } else if !self.raft.voters().contains(&nid) {
@@ -1400,7 +1779,9 @@ impl<P: PartitionState> ClusterEngine<P> {
                     });
                 }
                 SwimAction::UpsertPeer { node_id, addr } => {
-                    self.peer_swim_addrs.insert(node_id, addr);
+                    if self.peer_swim_addrs.insert(node_id, addr) != Some(addr) {
+                        self.topology_gen = self.topology_gen.saturating_add(1);
+                    }
                     if let SocketAddr::V4(v4) = addr {
                         let raft_port = self
                             .peer_metas
@@ -1606,6 +1987,7 @@ impl<P: PartitionState> ClusterEngine<P> {
                     }
                 }
                 RaftAction::SnapshotInstalled => {
+                    self.topology_gen = self.topology_gen.saturating_add(1);
                     self.push_event(
                         now_ns,
                         "raft",
@@ -1635,6 +2017,7 @@ impl<P: PartitionState> ClusterEngine<P> {
                     leader_id,
                     term,
                 } => {
+                    self.topology_gen = self.topology_gen.saturating_add(1);
                     self.push_event(
                         now_ns,
                         "raft",
@@ -1655,6 +2038,7 @@ impl<P: PartitionState> ClusterEngine<P> {
         now_ns: u64,
         out: &mut Vec<ClusterAction>,
     ) {
+        self.topology_gen = self.topology_gen.saturating_add(1);
         match effect {
             TopologyEffect::NodeRegistered {
                 node_id,
@@ -1693,27 +2077,48 @@ impl<P: PartitionState> ClusterEngine<P> {
                 if migration.from_node == self.node_id {
                     let drain_ep = migration.drain_epoch.as_u64();
                     if self.config.s3_enabled() {
-                        let (lsn, bytes) = self.store.encode_tablet_snapshot(tid);
-                        let key =
-                            tablet_snapshot_key(&self.config.cluster_name, tid, drain_ep, lsn);
-                        self.s3_puts_in_flight.insert(tid);
-                        self.drains_in_flight.insert(
-                            tid,
-                            DrainInFlight {
-                                drain_epoch: drain_ep,
-                                started_ns: now_ns,
-                                s3_uploaded: false,
-                                s3_key: key.clone(),
-                            },
-                        );
-                        out.push(ClusterAction::S3PutTabletSnapshot {
-                            tablet_id: tid,
-                            epoch: drain_ep,
-                            lsn,
-                            key,
-                            bytes,
-                            for_drain_epoch: Some(drain_ep),
-                        });
+                        let target_core = self.core_for_tablet(tid);
+                        if target_core == 0 {
+                            let (lsn, bytes) = self.store.encode_tablet_snapshot(tid);
+                            let key =
+                                tablet_snapshot_key(&self.config.cluster_name, tid, drain_ep, lsn);
+                            self.s3_puts_in_flight.insert(tid);
+                            self.s3_put_lsns.insert(tid, lsn);
+                            self.drains_in_flight.insert(
+                                tid,
+                                DrainInFlight {
+                                    drain_epoch: drain_ep,
+                                    started_ns: now_ns,
+                                    s3_uploaded: false,
+                                    s3_key: key.clone(),
+                                },
+                            );
+                            out.push(ClusterAction::S3PutTabletSnapshot {
+                                tablet_id: tid,
+                                epoch: drain_ep,
+                                lsn,
+                                key,
+                                bytes,
+                                for_drain_epoch: Some(drain_ep),
+                            });
+                        } else {
+                            self.s3_puts_in_flight.insert(tid);
+                            self.drains_in_flight.insert(
+                                tid,
+                                DrainInFlight {
+                                    drain_epoch: drain_ep,
+                                    started_ns: now_ns,
+                                    s3_uploaded: false,
+                                    s3_key: String::new(),
+                                },
+                            );
+                            out.push(ClusterAction::RequestShardSnapshot {
+                                target_core,
+                                tablet_id: tid,
+                                epoch: drain_ep,
+                                for_drain_epoch: Some(drain_ep),
+                            });
+                        }
                     } else {
                         self.notify_drain_complete(tid, drain_ep, String::new(), now_ns, out);
                     }
@@ -1736,11 +2141,24 @@ impl<P: PartitionState> ClusterEngine<P> {
                         new_owner.epoch.as_u64()
                     ),
                 );
+                let target_core = self.core_for_tablet(tid);
                 if previous_owner.node == self.node_id && new_owner.node != self.node_id {
-                    self.store.drop_tablet(tid);
+                    if target_core == 0 {
+                        self.store.drop_tablet(tid);
+                    } else {
+                        self.remote_shard_meta.remove(&tid);
+                        out.push(ClusterAction::DropShardTablet {
+                            target_core,
+                            tablet_id: tid,
+                        });
+                    }
                 } else if new_owner.node == self.node_id && previous_owner.node != self.node_id {
                     if self.config.s3_enabled() {
-                        self.store.mark_hydrating(tid);
+                        if target_core == 0 {
+                            self.store.mark_hydrating(tid);
+                        } else {
+                            self.remote_shard_meta.entry(tid).or_default().hydrating = true;
+                        }
                         if self.s3_hydrates_in_flight.insert(tid) {
                             out.push(ClusterAction::S3HydrateTablet {
                                 tablet_id: tid,
@@ -1748,9 +2166,11 @@ impl<P: PartitionState> ClusterEngine<P> {
                                 prefix: tablet_snapshot_prefix(&self.config.cluster_name, tid),
                             });
                         }
-                    } else {
+                    } else if target_core == 0 {
                         let t = self.store.tablet_mut(tid);
                         t.hydrating = false;
+                    } else {
+                        self.remote_shard_meta.entry(tid).or_default().hydrating = false;
                     }
                 }
             }
@@ -1807,30 +2227,51 @@ impl<P: PartitionState> ClusterEngine<P> {
     fn schedule_dirty_s3_checkpoints(&mut self, now_ns: u64, out: &mut Vec<ClusterAction>) {
         let interval_ns =
             u64::try_from(self.config.s3_checkpoint_interval.as_nanos()).unwrap_or(4_000_000_000);
-        let due: Vec<(u32, u64)> = {
-            let topo = self.raft.state_machine().topology();
-            self.store
-                .iter()
-                .filter_map(|(tid, data)| {
-                    if !data.dirty
-                        || data.hydrating
-                        || self.s3_puts_in_flight.contains(&tid)
-                        || now_ns.saturating_sub(data.last_checkpoint_ns) < interval_ns
-                    {
-                        return None;
-                    }
-                    let owner = topo.owner(TabletId(tid))?;
-                    if owner.node != self.node_id || topo.migration(TabletId(tid)).is_some() {
-                        return None;
-                    }
-                    Some((tid, owner.epoch.as_u64()))
-                })
-                .collect()
-        };
-        for (tid, epoch) in due {
+        let topo = self.raft.state_machine().topology();
+        let due_core0: Vec<(u32, u64)> = self
+            .store
+            .iter()
+            .filter_map(|(tid, data)| {
+                if self.core_for_tablet(tid) != 0
+                    || !data.dirty
+                    || data.hydrating
+                    || self.s3_puts_in_flight.contains(&tid)
+                    || now_ns.saturating_sub(data.last_checkpoint_ns) < interval_ns
+                {
+                    return None;
+                }
+                let owner = topo.owner(TabletId(tid))?;
+                if owner.node != self.node_id || topo.migration(TabletId(tid)).is_some() {
+                    return None;
+                }
+                Some((tid, owner.epoch.as_u64()))
+            })
+            .collect();
+        let due_remote: Vec<(usize, u32, u64)> = self
+            .remote_shard_meta
+            .iter()
+            .filter_map(|(&tid, meta)| {
+                let target_core = self.core_for_tablet(tid);
+                if target_core == 0
+                    || !meta.dirty
+                    || meta.hydrating
+                    || self.s3_puts_in_flight.contains(&tid)
+                    || now_ns.saturating_sub(meta.last_checkpoint_ns) < interval_ns
+                {
+                    return None;
+                }
+                let owner = topo.owner(TabletId(tid))?;
+                if owner.node != self.node_id || topo.migration(TabletId(tid)).is_some() {
+                    return None;
+                }
+                Some((target_core, tid, owner.epoch.as_u64()))
+            })
+            .collect();
+        for (tid, epoch) in due_core0 {
             let (lsn, bytes) = self.store.encode_tablet_snapshot(tid);
             let key = tablet_snapshot_key(&self.config.cluster_name, tid, epoch, lsn);
             self.s3_puts_in_flight.insert(tid);
+            self.s3_put_lsns.insert(tid, lsn);
             self.store.tablet_mut(tid).last_checkpoint_ns = now_ns;
             out.push(ClusterAction::S3PutTabletSnapshot {
                 tablet_id: tid,
@@ -1841,29 +2282,64 @@ impl<P: PartitionState> ClusterEngine<P> {
                 for_drain_epoch: None,
             });
         }
+        for (target_core, tid, epoch) in due_remote {
+            self.s3_puts_in_flight.insert(tid);
+            if let Some(meta) = self.remote_shard_meta.get_mut(&tid) {
+                meta.last_checkpoint_ns = now_ns;
+            }
+            out.push(ClusterAction::RequestShardSnapshot {
+                target_core,
+                tablet_id: tid,
+                epoch,
+                for_drain_epoch: None,
+            });
+        }
     }
 
     pub(crate) fn force_s3_checkpoints(&mut self, now_ns: u64, out: &mut Vec<ClusterAction>) {
-        let dirty: Vec<(u32, u64)> = {
-            let topo = self.raft.state_machine().topology();
-            self.store
-                .iter()
-                .filter_map(|(tid, data)| {
-                    if !data.dirty || data.hydrating || self.s3_puts_in_flight.contains(&tid) {
-                        return None;
-                    }
-                    let owner = topo.owner(TabletId(tid))?;
-                    if owner.node != self.node_id || topo.migration(TabletId(tid)).is_some() {
-                        return None;
-                    }
-                    Some((tid, owner.epoch.as_u64()))
-                })
-                .collect()
-        };
-        for (tid, epoch) in dirty {
+        let topo = self.raft.state_machine().topology();
+        let dirty_core0: Vec<(u32, u64)> = self
+            .store
+            .iter()
+            .filter_map(|(tid, data)| {
+                if self.core_for_tablet(tid) != 0
+                    || !data.dirty
+                    || data.hydrating
+                    || self.s3_puts_in_flight.contains(&tid)
+                {
+                    return None;
+                }
+                let owner = topo.owner(TabletId(tid))?;
+                if owner.node != self.node_id || topo.migration(TabletId(tid)).is_some() {
+                    return None;
+                }
+                Some((tid, owner.epoch.as_u64()))
+            })
+            .collect();
+        let dirty_remote: Vec<(usize, u32, u64)> = self
+            .remote_shard_meta
+            .iter()
+            .filter_map(|(&tid, meta)| {
+                let target_core = self.core_for_tablet(tid);
+                if target_core == 0
+                    || !meta.dirty
+                    || meta.hydrating
+                    || self.s3_puts_in_flight.contains(&tid)
+                {
+                    return None;
+                }
+                let owner = topo.owner(TabletId(tid))?;
+                if owner.node != self.node_id || topo.migration(TabletId(tid)).is_some() {
+                    return None;
+                }
+                Some((target_core, tid, owner.epoch.as_u64()))
+            })
+            .collect();
+        for (tid, epoch) in dirty_core0 {
             let (lsn, bytes) = self.store.encode_tablet_snapshot(tid);
             let key = tablet_snapshot_key(&self.config.cluster_name, tid, epoch, lsn);
             self.s3_puts_in_flight.insert(tid);
+            self.s3_put_lsns.insert(tid, lsn);
             self.store.tablet_mut(tid).last_checkpoint_ns = now_ns;
             out.push(ClusterAction::S3PutTabletSnapshot {
                 tablet_id: tid,
@@ -1871,6 +2347,18 @@ impl<P: PartitionState> ClusterEngine<P> {
                 lsn,
                 key,
                 bytes,
+                for_drain_epoch: None,
+            });
+        }
+        for (target_core, tid, epoch) in dirty_remote {
+            self.s3_puts_in_flight.insert(tid);
+            if let Some(meta) = self.remote_shard_meta.get_mut(&tid) {
+                meta.last_checkpoint_ns = now_ns;
+            }
+            out.push(ClusterAction::RequestShardSnapshot {
+                target_core,
+                tablet_id: tid,
+                epoch,
                 for_drain_epoch: None,
             });
         }
@@ -1933,6 +2421,18 @@ impl ClusterEngine<KvPartition> {
                 content_type: "application/json",
                 body: format!(
                     "{{\"error\":\"not_owner\",\"tablet\":{tablet_id},\"owner_node\":{owner_node},\"epoch\":{epoch}}}\n"
+                )
+                .into_bytes(),
+                actions,
+            },
+            AppOutcome::ForwardLocalCore {
+                target_core,
+                tablet_id,
+            } => AppHttpResponse {
+                status: "503 Service Unavailable",
+                content_type: "application/json",
+                body: format!(
+                    "{{\"error\":\"other_local_core\",\"tablet\":{tablet_id},\"target_core\":{target_core}}}\n"
                 )
                 .into_bytes(),
                 actions,

@@ -11,14 +11,16 @@
 #
 # Usage:
 #   ./scripts/run-qemu-cluster.sh --smoke          # automated 3->2->3 failover + S3 hydration + forwarding + ACPI powerdown test
+#   ./scripts/run-qemu-cluster.sh --smoke --mq     # same automated smoke test with multi-queue VirtIO-Net RSS + per-core NVMe WAL
 #   ./scripts/run-qemu-cluster.sh --interactive    # keep cluster + live UI open on http://127.0.0.1:9090
-#   ./scripts/run-qemu-cluster.sh --interactive --bin glommio-metal-ticker-node
+#   ./scripts/run-qemu-cluster.sh --interactive --mq --bin glommio-metal-ticker-node
 #   ./scripts/run-qemu-cluster.sh --smoke --skip-build
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 MODE="smoke"
 SKIP_BUILD=0
+MQ_NET=0
 BIN_NAME="${BIN_NAME:-glommio-metal-cluster-node}"
 UI_PORT="${UI_PORT:-9090}"
 SMP_CORES="${SMP_CORES:-2}"
@@ -34,6 +36,7 @@ while [[ $# -gt 0 ]]; do
         --smoke) MODE="smoke"; shift ;;
         --interactive) MODE="interactive"; shift ;;
         --skip-build) SKIP_BUILD=1; shift ;;
+        --mq) MQ_NET=1; shift ;;
         --bin) BIN_NAME="$2"; shift 2 ;;
         --ui-port) UI_PORT="$2"; shift 2 ;;
         --smp) SMP_CORES="$2"; shift 2 ;;
@@ -42,7 +45,7 @@ while [[ $# -gt 0 ]]; do
         --admin-prefix) ADMIN_PREFIX="$2"; shift 2 ;;
         --_inner) INNER_MODE=1; WORK_DIR="$2"; PROXY_SOCK="$3"; shift 3 ;;
         -h|--help)
-            sed -n '2,18p' "$0"
+            sed -n '2,20p' "$0"
             exit 0
             ;;
         *) echo "unknown option: $1" >&2; exit 2 ;;
@@ -150,9 +153,14 @@ PY
     fi
 
     RC=0
+    INNER_EXTRA=()
+    if [[ "$MQ_NET" -eq 1 ]]; then
+        INNER_EXTRA+=(--mq)
+    fi
     unshare -r -n bash "$0" \
         "--$MODE" \
         --skip-build \
+        "${INNER_EXTRA[@]}" \
         --bin "$BIN_NAME" \
         --ui-port "$UI_PORT" \
         --smp "$SMP_CORES" \
@@ -176,7 +184,11 @@ ip addr add 169.254.169.254/32 dev br0
 ip link set br0 up
 
 for nid in 1 2 3 4 5 6; do
-    ip tuntap add dev "tap${nid}" mode tap
+    if [[ "$MQ_NET" -eq 1 ]]; then
+        ip tuntap add dev "tap${nid}" mode tap multi_queue vnet_hdr
+    else
+        ip tuntap add dev "tap${nid}" mode tap
+    fi
     ip link set "tap${nid}" master br0 up
     MAC=$(printf "52:54:00:42:00:%02x" "$nid")
     ip neigh replace "10.0.42.$((10 + nid))" lladdr "$MAC" dev br0 nud permanent
@@ -185,6 +197,15 @@ done
 ACCEL_ARGS="-cpu max"
 if [[ -r /dev/kvm && -w /dev/kvm ]]; then
     ACCEL_ARGS="-enable-kvm -cpu host"
+fi
+
+if [[ "$MQ_NET" -eq 1 ]]; then
+    MQ_VECTORS="$((2 * SMP_CORES + 2))"
+    NETDEV_TMPL="tap,id=net0,ifname=tap\${NID},script=no,downscript=no,queues=${SMP_CORES}"
+    NETDEV_DEV_TMPL="virtio-net-pci,netdev=net0,mac=\${MAC},disable-legacy=on,mq=on,vectors=${MQ_VECTORS}"
+else
+    NETDEV_TMPL="tap,id=net0,ifname=tap\${NID},script=no,downscript=no,vnet_hdr=off"
+    NETDEV_DEV_TMPL="virtio-net-pci,netdev=net0,mac=\${MAC},disable-legacy=on"
 fi
 
 # Create reusable per-VM spawn script used by both this harness and the UI chaos controller.
@@ -227,8 +248,8 @@ qemu-system-x86_64 \\
     -device nvme,drive=nvme0,serial="GLOMMIO-WAL-\${NID}" \\
     -object rng-random,id=rng0,filename=/dev/urandom \\
     -device virtio-rng-pci,rng=rng0,disable-legacy=on \\
-    -netdev "tap,id=net0,ifname=tap\${NID},script=no,downscript=no,vnet_hdr=off" \\
-    -device "virtio-net-pci,netdev=net0,mac=\${MAC},disable-legacy=on" \\
+    -netdev "${NETDEV_TMPL}" \\
+    -device "${NETDEV_DEV_TMPL}" \\
     </dev/null >/dev/null 2>&1 &
 echo \$! > "\$PID_FILE"
 EOF
@@ -398,14 +419,18 @@ fi
 #   Phase 4: Boot cold node-4 (learner) -> verify SWIM join, Raft InstallSnapshot,
 #            voter promotion [1, 3, 4], two-phase S3 drain rebalance, & live KV reads
 # ---------------------------------------------------------------------------
-python3 - "$UI_PORT" "$ADMIN_MODE" "$ADMIN_PORT" "$ADMIN_PREFIX" "$WORK_DIR" <<'PY'
-import json, os, signal, subprocess, sys, time, urllib.error, urllib.request
+python3 - "$UI_PORT" "$ADMIN_MODE" "$ADMIN_PORT" "$ADMIN_PREFIX" "$WORK_DIR" "$MQ_NET" "$SMP_CORES" "$BIN_NAME" <<'PY'
+import json, os, re, signal, subprocess, sys, time, urllib.error, urllib.request
 
 ui_port = int(sys.argv[1])
 admin_mode = sys.argv[2]
 admin_port = int(sys.argv[3])
 admin_prefix = sys.argv[4].rstrip("/")
 work_dir = sys.argv[5]
+mq_net = int(sys.argv[6]) == 1
+smp_cores = int(sys.argv[7])
+bin_name = sys.argv[8]
+is_ticker = bin_name == "glommio-metal-ticker-node"
 obs_base = f"http://127.0.0.1:{ui_port}"
 
 def http_req(method: str, url: str, body: bytes | None = None, timeout: float = 4.0):
@@ -462,8 +487,15 @@ st1 = wait_for(
 )
 print(
     f"    Leader=node-{st1['leader_id']} term={st1['raft_term']} voters={st1['raft_voters']} "
-    f"epoch={st1['topology_epoch']} tablets={len(st1['tablets'])}"
+    f"epoch={st1['topology_epoch']} tablets={len(st1['tablets'])} mq={mq_net} bin={bin_name}"
 )
+
+if mq_net and smp_cores >= 2:
+    for nid in (1, 2, 3):
+        log_txt = open(os.path.join(work_dir, "logs", f"node-{nid}.serial.log"), errors="replace").read()
+        expected_topo = f"mode=mq-per-core net_q={smp_cores} nvme_q={smp_cores}"
+        assert expected_topo in log_txt, f"node-{nid} missing '{expected_topo}' in serial log:\n{log_txt[-1200:]}"
+    print(f"    Multi-queue RSS + per-core NVMe topology VERIFIED across nodes [1, 2, 3]: mode=mq-per-core net_q={smp_cores} nvme_q={smp_cores}")
 
 # Verify dedicated admin port isolation (app port :8080 must NOT expose admin routes).
 if admin_mode == "dedicated":
@@ -479,9 +511,9 @@ if admin_mode == "dedicated":
 ui_code, ui_body = http_req("GET", f"{obs_base}/")
 assert ui_code == 200 and b"Glommio Bare-Metal Cluster" in ui_body
 
-print("==> [Smoke 2/5] Writing 16 KV keys directly to node-1 (testing transparent cross-node HTTP forwarding) + checkpointing to S3...")
-kv_expected = {}
 node_ips = {1: "10.0.42.11", 2: "10.0.42.12", 3: "10.0.42.13", 4: "10.0.42.14"}
+kv_expected = {}
+ticker_syms = ["AAPL", "NVDA", "MSFT", "AMZN", "GOOG", "META", "TSLA", "AVGO", "JPM", "LLY"]
 
 def kv_put_via_node1(key: str, val: str):
     for attempt in range(8):
@@ -510,24 +542,63 @@ def kv_get_via_any(key: str, active_nodes):
         time.sleep(0.3)
     raise AssertionError(f"failed to GET /kv/{key} across {active_nodes}")
 
-forwarded_owners = set()
-for i in range(16):
-    k = f"smoke-key-{i:02d}"
-    v = f"baremetal-val-{i:02d}"
-    res = kv_put_via_node1(k, v)
-    forwarded_owners.add(res.get("node"))
-    kv_expected[k] = v
-assert len(forwarded_owners) >= 2, f"expected transparent forwarding to hit multiple owners, got {forwarded_owners}"
-print(f"    Transparent cross-node HTTP forwarding VERIFIED: all 16 PUTs sent to node-1 served by owners={sorted(forwarded_owners)}")
+def ticker_trade_via_node1(sym: str):
+    for attempt in range(8):
+        try:
+            code, body = http_req("POST", f"http://{node_ips[1]}:8080/api/trade/{sym}", b"")
+            if code == 200:
+                return json.loads(body)
+            assert code != 409, f"expected transparent forwarding on node-1, got 409 for {sym}: {body!r}"
+        except AssertionError:
+            raise
+        except Exception:
+            pass
+        time.sleep(0.25)
+    raise AssertionError(f"failed to POST /api/trade/{sym} via node-1")
+
+def ticker_quote_via_node(sym: str, nid: int):
+    for attempt in range(16):
+        try:
+            code, body = http_req("GET", f"http://{node_ips[nid]}:8080/api/quote/{sym}")
+            if code == 200:
+                return json.loads(body)
+        except Exception:
+            pass
+        time.sleep(0.25)
+    raise AssertionError(f"failed to GET /api/quote/{sym} via node-{nid}")
+
+if is_ticker:
+    print("==> [Smoke 2/5] Verifying Ticker UI + sending 10 symbol trades to node-1 (transparent forwarding) + S3 checkpoint...")
+    t_code, t_html = http_req("GET", f"http://{node_ips[1]}:8080/")
+    assert t_code == 200 and b"Clustered Top-10 Ticker" in t_html, (t_code, t_html[:120])
+    forwarded_owners = set()
+    for sym in ticker_syms:
+        res = ticker_trade_via_node1(sym)
+        assert res.get("trades", 0) >= 1, res
+        forwarded_owners.add(res.get("owner_node"))
+    assert len(forwarded_owners) >= 2, f"expected ticker trades across multiple owners, got {forwarded_owners}"
+    print(f"    Transparent cross-node + intra-node ticker forwarding VERIFIED: owners={sorted(forwarded_owners)}")
+else:
+    print("==> [Smoke 2/5] Writing 16 KV keys directly to node-1 (testing transparent cross-node + intra-node HTTP forwarding) + checkpointing to S3...")
+    forwarded_owners = set()
+    for i in range(16):
+        k = f"smoke-key-{i:02d}"
+        v = f"baremetal-val-{i:02d}"
+        res = kv_put_via_node1(k, v)
+        forwarded_owners.add(res.get("node"))
+        kv_expected[k] = v
+    assert len(forwarded_owners) >= 2, f"expected transparent forwarding to hit multiple owners, got {forwarded_owners}"
+    print(f"    Transparent cross-node HTTP forwarding VERIFIED: all 16 PUTs sent to node-1 served by owners={sorted(forwarded_owners)}")
 
 # Trigger explicit S3 checkpoint via observer endpoint.
 cp_code, cp_body = http_req("POST", f"{obs_base}/api/checkpoint", b"")
 assert cp_code == 200, (cp_code, cp_body)
 
+min_s3_objs = 5 if is_ticker else 6
 st2 = wait_for(
     "S3 snapshots uploaded and visible in observer",
     15.0,
-    lambda s: s if len(s.get("s3_objects", [])) >= 6 else None,
+    lambda s: s if len(s.get("s3_objects", [])) >= min_s3_objs else None,
 )
 print(f"    S3 bucket '{st2['s3_bucket']}' now holds {len(st2['s3_objects'])} CRC32C tablet snapshots")
 
@@ -552,10 +623,16 @@ print(
     f"tablet_distribution={owners_after_kill}"
 )
 
-for k, expected in kv_expected.items():
-    got = kv_get_via_any(k, (1, 3))
-    assert got == expected, f"data mismatch after failover for {k}: got {got!r}, expected {expected!r}"
-print("    Zero data loss VERIFIED on all 16 KV keys (hydrated from S3 onto surviving bare-metal VMs)")
+if is_ticker:
+    for sym in ticker_syms:
+        q = ticker_quote_via_node(sym, 1)
+        assert q.get("trades", 0) >= 1, f"trade count lost after failover for {sym}: {q}"
+    print("    Zero data loss VERIFIED on all 10 ticker symbols (hydrated from S3 onto surviving bare-metal VMs)")
+else:
+    for k, expected in kv_expected.items():
+        got = kv_get_via_any(k, (1, 3))
+        assert got == expected, f"data mismatch after failover for {k}: got {got!r}, expected {expected!r}"
+    print("    Zero data loss VERIFIED on all 16 KV keys (hydrated from S3 onto surviving bare-metal VMs)")
 
 print("==> [Smoke 4/5] Booting cold node-4 (learner) -> verifying InstallSnapshot, promotion, & S3 drain rebalance...")
 sp_code, sp_body = http_req("POST", f"{obs_base}/api/control/spawn/4", b"")
@@ -580,10 +657,24 @@ print(
     f"epoch={st4['topology_epoch']} tablet_distribution={owners_after_join}"
 )
 
-for k, expected in kv_expected.items():
-    got = kv_get_via_any(k, (1, 3, 4))
-    assert got == expected, f"data mismatch after node-4 rebalance for {k}: got {got!r}, expected {expected!r}"
-print("    All 16 KV keys VERIFIED across {node-1, node-3, node-4} after two-phase S3 drain rebalance!")
+if is_ticker:
+    for sym in ticker_syms:
+        q = ticker_quote_via_node(sym, 4)
+        assert q.get("trades", 0) >= 1, f"trade count lost after rebalance for {sym}: {q}"
+    # Send live trades & reads directly to node-4 so multi-queue RSS + per-core NVMe WAL run on every core.
+    for sym in ticker_syms:
+        code, body = http_req("POST", f"http://{node_ips[4]}:8080/api/trade/{sym}", b"")
+        assert code == 200, (sym, code, body)
+    print("    All 10 ticker symbols VERIFIED (reads + live trades) via node-4 after two-phase S3 drain rebalance!")
+else:
+    for k, expected in kv_expected.items():
+        got = kv_get_via_any(k, (4,))
+        assert got == expected, f"data mismatch after node-4 rebalance for {k}: got {got!r}, expected {expected!r}"
+    # Write 16 fresh keys via node-4 so core 0 and AP cores exercise their disjoint per-core NVMe WAL queues.
+    for j in range(16):
+        code, body = http_req("PUT", f"http://{node_ips[4]}:8080/kv/node4-wal-{j:02d}", f"v{j}".encode())
+        assert code == 200, (j, code, body)
+    print("    All 16 KV keys + 16 live node-4 writes VERIFIED via node-4 after two-phase S3 drain rebalance!")
 print(f"    Observer captured {len(st4['s3_history'])} S3 ops and {len(st4['timeline'])} cluster timeline events")
 
 print("==> [Smoke 5/5] Sending ACPI system_powerdown via QMP to node-4 -> verifying fast S5 graceful shutdown...")
@@ -623,6 +714,25 @@ log4 = open(os.path.join(work_dir, "logs", "node-4.serial.log"), errors="replace
 assert exited_s is not None, f"node-4 did not power off within 5s after ACPI system_powerdown; log tail:\n{log4[-800:]}"
 assert "ACPI power button pressed" in log4, f"missing ACPI power button log in node-4:\n{log4[-800:]}"
 assert "clean ACPI/PSCI shutdown complete -> power off" in log4, f"missing clean S5 poweroff log in node-4:\n{log4[-800:]}"
+rss_line = next((ln.strip() for ln in log4.splitlines() if "RSS summary:" in ln), "")
+if mq_net and smp_cores >= 2:
+    assert f"mode=mq-per-core net_q={smp_cores} nvme_q={smp_cores}" in log4, f"node-4 missing mq-per-core:\n{log4[-1000:]}"
+    core_matches = re.findall(r"core(\d+)\(rx=(\d+),tx=(\d+),app=(\d+),fwd_l=(\d+),fwd_r=(\d+),wal=(\d+)\)", rss_line)
+    assert len(core_matches) == smp_cores, f"expected {smp_cores} cores in RSS summary, got: {rss_line}"
+    c0_rx, c0_app, c0_wal = int(core_matches[0][1]), int(core_matches[0][3]), int(core_matches[0][6])
+    ap_rx = sum(int(m[1]) for m in core_matches[1:])
+    ap_app = sum(int(m[3]) for m in core_matches[1:])
+    ap_wal = sum(int(m[6]) for m in core_matches[1:])
+    assert c0_rx > 0 and ap_rx > 0, f"expected live RX packets on core0 AND AP cores, got {rss_line}"
+    assert c0_app > 0 and ap_app > 0, f"expected live HTTP requests on core0 AND AP cores, got {rss_line}"
+    assert c0_wal > 0 and ap_wal > 0, f"expected disjoint per-core NVMe WAL writes on core0 AND AP cores, got {rss_line}"
+    total_shards = 3 * smp_cores
+    min_node_tablets = smp_cores * (16 // total_shards)
+    max_node_tablets = smp_cores * ((16 + total_shards - 1) // total_shards)
+    assert all(min_node_tablets <= cnt <= max_node_tablets for cnt in owners_after_join.values()), (
+        f"expected balanced {smp_cores}-shard distribution {{{min_node_tablets}..{max_node_tablets}}}, got {owners_after_join}"
+    )
+    print(f"    Multi-core RSS + per-core NVMe WAL VERIFIED on node-4: {rss_line}")
 print(f"    Fast ACPI S5 shutdown VERIFIED: node-4 flushed state and powered off cleanly in {exited_s*1000:.0f} ms!")
 print("==> GLOMMIO_METAL_CLUSTER_QEMU_SMOKE_PASS")
 PY

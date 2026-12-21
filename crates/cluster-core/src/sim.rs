@@ -204,10 +204,13 @@ impl<A: MetalApp> SimAppCluster<A> {
                 }
                 match fwd_outcome {
                     AppOutcome::Respond(resp) => resp,
-                    AppOutcome::Forward { .. } => {
+                    AppOutcome::Forward { .. } | AppOutcome::ForwardLocalCore { .. } => {
                         AppResponse::service_unavailable("forward loop prevented")
                     }
                 }
+            }
+            AppOutcome::ForwardLocalCore { .. } => {
+                AppResponse::service_unavailable("multi-core shard not configured in simulator")
             }
         }
     }
@@ -317,7 +320,7 @@ impl<A: MetalApp> SimAppCluster<A> {
                             None => (None, None, None),
                         };
                         if let Some(node) = self.nodes.get_mut(&src_id) {
-                            node.engine.on_s3_hydrate_complete(
+                            for next in node.engine.on_s3_hydrate_complete(
                                 tablet_id,
                                 key,
                                 etag,
@@ -326,9 +329,15 @@ impl<A: MetalApp> SimAppCluster<A> {
                                 true,
                                 None,
                                 self.now_ns,
-                            );
+                            ) {
+                                queue.push((src_id, next));
+                            }
                         }
                     }
+                    ClusterAction::RequestShardSnapshot { .. }
+                    | ClusterAction::InstallShardSnapshot { .. }
+                    | ClusterAction::MarkShardCheckpointed { .. }
+                    | ClusterAction::DropShardTablet { .. } => {}
                 }
             }
         }
