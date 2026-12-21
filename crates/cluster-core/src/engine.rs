@@ -28,9 +28,12 @@ use swim_gossip::{
 use tablet_topology::{RouteEpoch, TabletId, TopologyCommand, TopologyEffect};
 
 use crate::{
+    app::{AppContext, AppOutcome, AppRequest, KvApp, MetalApp},
     config::ClusterBootConfig,
     state_machine::TopologyRaftSm,
-    tablet_store::{TabletStore, tablet_snapshot_key, tablet_snapshot_prefix},
+    tablet_store::{
+        KvPartition, PartitionState, TabletStore, tablet_snapshot_key, tablet_snapshot_prefix,
+    },
     wire::{
         PeerMeta, RaftWireMsg, SwimWireMsg, decode_persistent_state, decode_raft_msg,
         decode_swim_msg, encode_persistent_state, encode_raft_msg, encode_swim_msg,
@@ -159,8 +162,9 @@ struct DrainInFlight {
 
 /// Pure `#![no_std]` sans-IO bare-metal cluster state machine orchestrating SWIM
 /// gossip, Raft topology consensus, two-phase lease-fenced virtual-tablet
-/// migration, local tablet KV storage, S3 checkpoints/hydration, and inspection.
-pub struct ClusterEngine {
+/// migration, generic [`PartitionState`] storage, S3 checkpoints/hydration, and
+/// configurable admin inspection.
+pub struct ClusterEngine<P: PartitionState = KvPartition> {
     config: ClusterBootConfig,
     node_id: u32,
     node_epoch: u64,
@@ -168,7 +172,7 @@ pub struct ClusterEngine {
     local_meta: PeerMeta,
     swim: SwimMembership<u32, PeerMeta>,
     raft: RaftNode<TopologyRaftSm, u32>,
-    store: TabletStore,
+    store: TabletStore<P>,
     peer_raft_addrs: BTreeMap<u32, SocketAddr>,
     peer_swim_addrs: BTreeMap<u32, SocketAddr>,
     peer_metas: BTreeMap<u32, PeerMeta>,
@@ -185,7 +189,7 @@ pub struct ClusterEngine {
     next_event_seq: u64,
 }
 
-impl core::fmt::Debug for ClusterEngine {
+impl<P: PartitionState> core::fmt::Debug for ClusterEngine<P> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("ClusterEngine")
             .field("cluster", &self.config.cluster_name)
@@ -197,7 +201,7 @@ impl core::fmt::Debug for ClusterEngine {
     }
 }
 
-impl ClusterEngine {
+impl<P: PartitionState> ClusterEngine<P> {
     /// Initializes a [`ClusterEngine`] from `config`, `local_ip`, optional
     /// recovered Raft `persisted_raft_bytes`, and initial monotonic timestamp `now_ns`.
     #[must_use]
@@ -379,8 +383,81 @@ impl ClusterEngine {
     /// Borrows the local [`TabletStore`].
     #[inline]
     #[must_use]
-    pub const fn store(&self) -> &TabletStore {
+    pub const fn store(&self) -> &TabletStore<P> {
         &self.store
+    }
+
+    /// Mutable access to the local [`TabletStore`].
+    #[inline]
+    pub(crate) fn store_mut(&mut self) -> &mut TabletStore<P> {
+        &mut self.store
+    }
+
+    /// Local IPv4 address bound by this node.
+    #[inline]
+    #[must_use]
+    pub const fn local_ip(&self) -> Ipv4Addr {
+        self.local_ip
+    }
+
+    /// Current Raft role string (`"Leader"`, `"Candidate"`, `"Follower"`).
+    #[inline]
+    #[must_use]
+    pub fn raft_role_str(&self) -> &'static str {
+        role_str(self.raft.role())
+    }
+
+    /// Resolves `node_id`'s private HTTP `ip:app_port` socket address if known.
+    #[must_use]
+    pub fn peer_http_addr(&self, node_id: u32) -> Option<SocketAddr> {
+        if node_id == self.node_id {
+            return Some(SocketAddr::V4(SocketAddrV4::new(
+                self.local_ip,
+                self.config.app_port,
+            )));
+        }
+        let swim_addr = self.peer_swim_addrs.get(&node_id).copied()?;
+        let app_port = self
+            .peer_metas
+            .get(&node_id)
+            .map_or(self.config.app_port, |m| {
+                if m.app_port > 0 {
+                    m.app_port
+                } else {
+                    self.config.app_port
+                }
+            });
+        match swim_addr {
+            SocketAddr::V4(v4) => Some(SocketAddr::V4(SocketAddrV4::new(*v4.ip(), app_port))),
+            SocketAddr::V6(_) => None,
+        }
+    }
+
+    /// Dispatches an incoming application-plane HTTP request through `app`,
+    /// returning the [`AppOutcome`] (immediate response or transparent
+    /// cross-node forward) plus any emitted [`ClusterAction`] side effects.
+    pub fn dispatch_http<A: MetalApp<Partition = P>>(
+        &mut self,
+        app: &mut A,
+        req: &AppRequest<'_>,
+        now_ns: u64,
+    ) -> (AppOutcome, Vec<ClusterAction>) {
+        let mut ctx = AppContext::new(self, now_ns);
+        let outcome = app.handle_http(req, &mut ctx);
+        (outcome, ctx.into_actions())
+    }
+
+    /// Runs `app`'s periodic timer hook (~50 Hz), returning any emitted
+    /// [`ClusterAction`] side effects (such as NVMe WAL frames).
+    pub fn dispatch_app_tick<A: MetalApp<Partition = P>>(
+        &mut self,
+        app: &mut A,
+        now_ms: u64,
+        now_ns: u64,
+    ) -> Vec<ClusterAction> {
+        let mut ctx = AppContext::new(self, now_ns);
+        app.on_tick(now_ms, &mut ctx);
+        ctx.into_actions()
     }
 
     /// Advances periodic SWIM probes, Raft heartbeats/elections, leader failover
@@ -428,6 +505,15 @@ impl ClusterEngine {
 
         if self.raft.is_leader() {
             self.drive_leader_control_plane(now_ns, &mut out);
+        }
+
+        // Prune completed/superseded drains so stale DrainComplete retries stop immediately.
+        {
+            let topo = self.raft.state_machine().topology();
+            self.drains_in_flight.retain(|&tid, d| {
+                topo.migration(TabletId(tid))
+                    .is_some_and(|m| m.drain_epoch.as_u64() == d.drain_epoch)
+            });
         }
 
         // Re-send DrainComplete if a Phase 1 S3 checkpoint already finished and leader
@@ -694,7 +780,13 @@ impl ClusterEngine {
                 s3_key,
             } => {
                 self.peer_raft_addrs.insert(peer_id, from);
-                if self.raft.is_leader() {
+                let active_match = self
+                    .raft
+                    .state_machine()
+                    .topology()
+                    .migration(TabletId(tablet_id))
+                    .is_some_and(|m| m.drain_epoch.as_u64() == drain_epoch);
+                if self.raft.is_leader() && active_match {
                     self.push_event(
                         now_ns,
                         "migration",
@@ -848,7 +940,7 @@ impl ClusterEngine {
                         let keys = self
                             .store
                             .get_tablet(tablet_id)
-                            .map_or(0, |t| t.entries.len());
+                            .map_or(0, |t| t.state.item_count());
                         self.push_event(
                             now_ns,
                             "s3",
@@ -889,175 +981,6 @@ impl ClusterEngine {
                     error.as_deref().unwrap_or("unknown")
                 ),
             );
-        }
-    }
-
-    /// Handles a cluster data-plane HTTP request (`GET /kv/<key>`, `PUT /kv/<key>`,
-    /// or `POST /checkpoint` to trigger an immediate S3 flush of dirty tablets).
-    pub fn handle_app_http(
-        &mut self,
-        method: &str,
-        path: &str,
-        body: &[u8],
-        now_ns: u64,
-    ) -> AppHttpResponse {
-        if method == "GET" && path == "/" {
-            let role = role_str(self.raft.role());
-            let table = self.raft.state_machine().topology().table();
-            let epoch = table.topology_epoch().as_u64();
-            let tablets = table.num_tablets();
-            return AppHttpResponse {
-                status: "200 OK",
-                content_type: "application/json",
-                body: format!(
-                    "{{\"service\":\"glommio-metal-cluster\",\"cluster\":\"{}\",\"node_id\":{},\"az\":\"{}\",\"raft_role\":\"{}\",\"topology_epoch\":{},\"num_tablets\":{},\"endpoints\":{{\"kv\":\"GET/PUT /kv/<key>\",\"checkpoint\":\"POST /checkpoint\"}}}}\n",
-                    self.config.cluster_name,
-                    self.node_id,
-                    self.config.az,
-                    role,
-                    epoch,
-                    tablets
-                )
-                .into_bytes(),
-                actions: Vec::new(),
-            };
-        }
-
-        if method == "POST" && path == "/checkpoint" {
-            let mut actions = Vec::new();
-            if self.config.s3_enabled() {
-                self.force_s3_checkpoints(now_ns, &mut actions);
-            }
-            let count = actions.len();
-            return AppHttpResponse {
-                status: "200 OK",
-                content_type: "application/json",
-                body: format!("{{\"triggered_checkpoints\":{count}}}\n").into_bytes(),
-                actions,
-            };
-        }
-
-        if let Some(key) = path.strip_prefix("/kv/") {
-            if key.is_empty() || key.len() > 256 {
-                return AppHttpResponse {
-                    status: "400 Bad Request",
-                    content_type: "application/json",
-                    body: b"{\"error\":\"invalid key\"}\n".to_vec(),
-                    actions: Vec::new(),
-                };
-            }
-            let topo = self.raft.state_machine().topology();
-            let tid = topo.table().tablet_for_key(key);
-            let Some(owner) = topo.owner(tid) else {
-                return AppHttpResponse {
-                    status: "503 Service Unavailable",
-                    content_type: "application/json",
-                    body: b"{\"error\":\"topology unavailable\"}\n".to_vec(),
-                    actions: Vec::new(),
-                };
-            };
-
-            if let Err(rej) = topo.validate_ownership(tid, owner.epoch, self.node_id, None) {
-                let hint_node = match rej {
-                    tablet_topology::RouteRejection::NotOwner {
-                        owner_hint: Some(h),
-                        ..
-                    } => Some(h.node),
-                    _ => None,
-                };
-                let hint_str = match hint_node {
-                    Some(n) => format!("{n}"),
-                    None => String::from("null"),
-                };
-                return AppHttpResponse {
-                    status: "409 Conflict",
-                    content_type: "application/json",
-                    body: format!(
-                        "{{\"error\":\"not_owner\",\"tablet\":{},\"owner_node\":{},\"epoch\":{}}}\n",
-                        tid.as_u32(),
-                        hint_str,
-                        owner.epoch.as_u64()
-                    )
-                    .into_bytes(),
-                    actions: Vec::new(),
-                };
-            }
-
-            if self
-                .store
-                .get_tablet(tid.as_u32())
-                .is_some_and(|t| t.hydrating)
-            {
-                return AppHttpResponse {
-                    status: "503 Service Unavailable",
-                    content_type: "application/json",
-                    body: format!("{{\"error\":\"hydrating\",\"tablet\":{}}}\n", tid.as_u32())
-                        .into_bytes(),
-                    actions: Vec::new(),
-                };
-            }
-
-            match method {
-                "GET" => match self.store.get(tid.as_u32(), key) {
-                    Some(val) => AppHttpResponse {
-                        status: "200 OK",
-                        content_type: "application/octet-stream",
-                        body: val.to_vec(),
-                        actions: Vec::new(),
-                    },
-                    None => AppHttpResponse {
-                        status: "404 Not Found",
-                        content_type: "application/json",
-                        body: format!(
-                            "{{\"error\":\"not_found\",\"tablet\":{},\"node\":{}}}\n",
-                            tid.as_u32(),
-                            self.node_id
-                        )
-                        .into_bytes(),
-                        actions: Vec::new(),
-                    },
-                },
-                "PUT" | "POST" => {
-                    let lsn = self
-                        .store
-                        .put(tid.as_u32(), String::from(key), body.to_vec());
-                    let mut wal_payload = Vec::with_capacity(key.len() + 1 + body.len());
-                    wal_payload.extend_from_slice(key.as_bytes());
-                    wal_payload.push(b'=');
-                    wal_payload.extend_from_slice(body);
-                    let actions = vec![ClusterAction::PersistTabletWal {
-                        tablet_id: tid.as_u32(),
-                        lsn,
-                        payload: wal_payload,
-                    }];
-                    AppHttpResponse {
-                        status: "200 OK",
-                        content_type: "application/json",
-                        body: format!(
-                            "{{\"ok\":true,\"node\":{},\"tablet\":{},\"epoch\":{},\"lsn\":{}}}\n",
-                            self.node_id,
-                            tid.as_u32(),
-                            owner.epoch.as_u64(),
-                            lsn
-                        )
-                        .into_bytes(),
-                        actions,
-                    }
-                }
-                _ => AppHttpResponse {
-                    status: "405 Method Not Allowed",
-                    content_type: "application/json",
-                    body: b"{\"error\":\"method_not_allowed\"}\n".to_vec(),
-                    actions: Vec::new(),
-                },
-            }
-        } else {
-            AppHttpResponse {
-                status: "404 Not Found",
-                content_type: "application/json",
-                body: b"{\"error\":\"not_found\"}\n".to_vec(),
-                actions: Vec::new(),
-            }
         }
     }
 
@@ -1169,7 +1092,7 @@ impl ClusterEngine {
                 epoch: owner.epoch.as_u64(),
                 state: String::from(state),
                 migrating_to: draining.map(|m| m.to_node),
-                key_count: local_data.map_or(0, |d| d.entries.len() as u64),
+                key_count: local_data.map_or(0, |d| d.state.item_count()),
                 lsn: local_data.map_or(0, |d| d.lsn),
                 last_s3_key: local_data.and_then(|d| d.last_s3_key.clone()),
                 last_s3_etag: local_data.and_then(|d| d.last_s3_etag.clone()),
@@ -1920,7 +1843,7 @@ impl ClusterEngine {
         }
     }
 
-    fn force_s3_checkpoints(&mut self, now_ns: u64, out: &mut Vec<ClusterAction>) {
+    pub(crate) fn force_s3_checkpoints(&mut self, now_ns: u64, out: &mut Vec<ClusterAction>) {
         let dirty: Vec<(u32, u64)> = {
             let topo = self.raft.state_machine().topology();
             self.store
@@ -1974,6 +1897,47 @@ impl ClusterEngine {
             kind: String::from(kind),
             message,
         });
+    }
+}
+
+impl ClusterEngine<KvPartition> {
+    /// Convenience direct KV HTTP handler (`GET /`, `GET/PUT /kv/<key>`,
+    /// `POST /checkpoint`) returning `409 Conflict` with owner hints when a key
+    /// belongs to another node. Prefer [`Self::dispatch_http`] with [`KvApp`]
+    /// for transparent cross-node forwarding.
+    pub fn handle_app_http(
+        &mut self,
+        method: &str,
+        path: &str,
+        body: &[u8],
+        now_ns: u64,
+    ) -> AppHttpResponse {
+        let mut req = AppRequest::new(method, path, path, body);
+        req.no_forward = true;
+        let mut app = KvApp;
+        let (outcome, actions) = self.dispatch_http(&mut app, &req, now_ns);
+        match outcome {
+            AppOutcome::Respond(r) => AppHttpResponse {
+                status: r.status,
+                content_type: r.content_type,
+                body: r.body,
+                actions,
+            },
+            AppOutcome::Forward {
+                owner_node,
+                tablet_id,
+                epoch,
+                ..
+            } => AppHttpResponse {
+                status: "409 Conflict",
+                content_type: "application/json",
+                body: format!(
+                    "{{\"error\":\"not_owner\",\"tablet\":{tablet_id},\"owner_node\":{owner_node},\"epoch\":{epoch}}}\n"
+                )
+                .into_bytes(),
+                actions,
+            },
+        }
     }
 }
 

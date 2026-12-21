@@ -1,12 +1,26 @@
 [package]
-name         = "glommio-metal-cluster-node"
+name         = "glommio-metal-node"
 version      = "0.1.0"
 edition      = "2024"
 rust-version = "1.100"
 license      = "Apache-2.0 OR MIT"
-description  = "Pure-Rust bare-metal UEFI unikernel cluster node combining SWIM gossip, Raft topology consensus, two-phase virtual-tablet migration, NVMe WAL, S3 checkpoints/hydration, and configurable admin inspection."
+description  = "Reusable pure-Rust Layer 4 bare-metal UEFI node SDK & cluster runner (`MetalApp` + `metal_node_main!`) with SWIM, Raft, NVMe WAL, S3 hydration, transparent cross-node HTTP forwarding, and fast ACPI/PSCI graceful shutdown."
 repository   = "https://github.com/slipstreamhq/glommio-metal-cluster"
 publish      = false
+
+[lib]
+name = "glommio_metal_node"
+path = "src/lib.rs"
+
+[[bin]]
+name = "glommio-metal-cluster-node"
+path = "src/main.rs"
+test = false
+
+[[bin]]
+name = "glommio-metal-ticker-node"
+path = "src/bin/ticker.rs"
+test = false
 
 [features]
 default   = []
@@ -15,13 +29,14 @@ default   = []
 qemu-exit = []
 
 [dependencies]
-glommio-cluster-inspect = { path = "../cluster-inspect", default-features = false }
+glommio-cluster-inspect    = { path = "../cluster-inspect", default-features = false }
 glommio-metal-cluster-core = { path = "../cluster-core", default-features = false }
-glommio-metal-drivers = { git = "https://github.com/slipstreamhq/glommio-metal-drivers.git", rev = "a5e47e5", features = ["runtime"] }
-glommio-metal-hal = { git = "https://github.com/slipstreamhq/glommio-metal-hal.git", rev = "c2acd21", default-features = false, features = ["alloc"] }
-glommio-metal-net = { git = "https://github.com/slipstreamhq/glommio-metal-net.git", rev = "44222ab", features = ["metal-net", "http", "http-client", "aws-s3"] }
-glommio-metal-runtime = { git = "https://github.com/slipstreamhq/glommio-metal-runtime.git", rev = "08f5082", features = ["shardheap"] }
-journal-core = { git = "https://github.com/slipstreamhq/journal-core.git", rev = "1a9ab33", default-features = false }
+glommio-metal-ticker-app   = { path = "../ticker-app", default-features = false }
+glommio-metal-drivers      = { git = "https://github.com/slipstreamhq/glommio-metal-drivers.git", rev = "539a10e", features = ["runtime"] }
+glommio-metal-hal          = { git = "https://github.com/slipstreamhq/glommio-metal-hal.git", rev = "9376a62", default-features = false, features = ["alloc"] }
+glommio-metal-net          = { git = "https://github.com/slipstreamhq/glommio-metal-net.git", rev = "fe6b245", features = ["metal-net", "http", "http-client", "aws-s3"] }
+glommio-metal-runtime      = { git = "https://github.com/slipstreamhq/glommio-metal-runtime.git", rev = "60420c8", features = ["shardheap"] }
+journal-core               = { git = "https://github.com/slipstreamhq/journal-core.git", rev = "1a9ab33", default-features = false }
 # Force pure-software SHA-1/SHA-2 crates on UEFI/bare-metal `-sse` targets so
 # LLVM never ICEs on SSE/SHA-NI intrinsics at -O0.
 sha1 = { version = "0.10", default-features = false, features = ["force-soft"] }

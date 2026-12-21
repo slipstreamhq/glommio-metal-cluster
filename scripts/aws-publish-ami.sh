@@ -27,8 +27,8 @@ case "$ARCH" in
         ;;
 esac
 
-EFI_BIN="$ROOT_DIR/crates/metal-node/target/$TARGET/release/glommio-metal-cluster-node.efi"
-IMG_PATH="$ROOT_DIR/dist/glommio-metal-cluster-${AWS_ARCH}-1g.img"
+EFI_BIN="$ROOT_DIR/crates/metal-node/target/$TARGET/release/${BIN_NAME:-glommio-metal-cluster-node}.efi"
+IMG_PATH="$ROOT_DIR/dist/${BIN_NAME:-glommio-metal-cluster-node}-${AWS_ARCH}-1g.img"
 
 command -v aws >/dev/null 2>&1 || { echo "error: aws CLI v2 not found" >&2; exit 1; }
 command -v python3 >/dev/null 2>&1 || { echo "error: python3 not found" >&2; exit 1; }
@@ -36,8 +36,8 @@ command -v python3 >/dev/null 2>&1 || { echo "error: python3 not found" >&2; exi
 echo "==> Verifying AWS CLI session (region=$REGION)"
 aws sts get-caller-identity --output table >/dev/null
 
-echo "==> Building release UEFI cluster node (without qemu-exit) for $TARGET"
-(cd "$ROOT_DIR/crates/metal-node" && cargo build --release --target "$TARGET")
+echo "==> Building release UEFI cluster node (bin=${BIN_NAME:-glommio-metal-cluster-node}, without qemu-exit) for $TARGET"
+(cd "$ROOT_DIR/crates/metal-node" && cargo build --release --target "$TARGET" --bin "${BIN_NAME:-glommio-metal-cluster-node}")
 
 echo "==> Packaging 1 GiB sparse UEFI GPT + FAT32 disk image ($BOOT_NAME)"
 python3 "$ROOT_DIR/scripts/make-uefi-gpt-img.py" "$EFI_BIN" "$IMG_PATH" 1024 "$BOOT_NAME"

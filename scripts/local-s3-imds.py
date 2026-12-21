@@ -129,6 +129,14 @@ class ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
     daemon_threads = True
     allow_reuse_address = True
 
+    def server_bind(self):
+        # Skip http.server.HTTPServer's socket.getfqdn() reverse-DNS lookup,
+        # which blocks for several seconds inside an isolated unshare -r -n netns.
+        socketserver.TCPServer.server_bind(self)
+        host, port = self.server_address[:2]
+        self.server_name = str(host)
+        self.server_port = int(port)
+
 
 def make_imds_handler(cfg: argparse.Namespace):
     class ImdsHandler(http.server.BaseHTTPRequestHandler):

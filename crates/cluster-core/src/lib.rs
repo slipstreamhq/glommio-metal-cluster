@@ -12,20 +12,29 @@ extern crate alloc;
 #[cfg(test)]
 extern crate std;
 
+pub mod app;
 pub mod config;
 pub mod engine;
+pub mod sim;
 pub mod state_machine;
 pub mod tablet_store;
 pub mod wire;
 
 pub use crate::{
+    app::{
+        AppContext, AppOutcome, AppRequest, AppResponse, KeyRoute, KvApp, MetalApp, PartitionHandle,
+    },
     config::{
         ClusterBootConfig, DEFAULT_APP_PORT, DEFAULT_NUM_TABLETS, DEFAULT_RAFT_PORT,
         DEFAULT_SWIM_PORT, SeedPeer,
     },
     engine::{AppHttpResponse, ClusterAction, ClusterEngine, NodeRuntimeInfo},
+    sim::SimAppCluster,
     state_machine::TopologyRaftSm,
-    tablet_store::{TabletData, TabletStore, tablet_snapshot_key, tablet_snapshot_prefix},
+    tablet_store::{
+        KvPartition, PartitionState, TabletData, TabletStore, tablet_snapshot_key,
+        tablet_snapshot_prefix,
+    },
     wire::{
         PeerMeta, RaftWireMsg, SwimWireMsg, decode_persistent_state, decode_raft_msg,
         decode_swim_msg, encode_persistent_state, encode_raft_msg, encode_swim_msg,
@@ -476,6 +485,133 @@ mod tests {
             let _ = decode_swim_msg(&buf);
             let _ = decode_raft_msg(&buf);
             let _ = decode_persistent_state(&buf);
+        }
+    }
+
+    /// Custom non-KV `MetalApp` proving zero actor coupling, single-node mode,
+    /// transparent cross-node forwarding, and S3 crash hydration.
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
+    struct CounterPartition {
+        counts: BTreeMap<String, u64>,
+    }
+
+    impl PartitionState for CounterPartition {
+        fn encode_snapshot(&self, out: &mut Vec<u8>) {
+            out.extend_from_slice(&(self.counts.len() as u32).to_le_bytes());
+            for (k, v) in &self.counts {
+                out.extend_from_slice(&(k.len() as u16).to_le_bytes());
+                out.extend_from_slice(k.as_bytes());
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+
+        fn decode_snapshot(bytes: &[u8]) -> Result<Self, &'static str> {
+            if bytes.len() < 4 {
+                return Err("truncated");
+            }
+            let n = u32::from_le_bytes(bytes[0..4].try_into().unwrap()) as usize;
+            let mut pos = 4usize;
+            let mut counts = BTreeMap::new();
+            for _ in 0..n {
+                let klen = u16::from_le_bytes(bytes[pos..pos + 2].try_into().unwrap()) as usize;
+                pos += 2;
+                let k = String::from(core::str::from_utf8(&bytes[pos..pos + klen]).unwrap());
+                pos += klen;
+                let v = u64::from_le_bytes(bytes[pos..pos + 8].try_into().unwrap());
+                pos += 8;
+                counts.insert(k, v);
+            }
+            Ok(Self { counts })
+        }
+
+        fn item_count(&self) -> u64 {
+            self.counts.len() as u64
+        }
+    }
+
+    #[derive(Clone, Debug, Default)]
+    struct CounterApp;
+
+    impl MetalApp for CounterApp {
+        type Partition = CounterPartition;
+
+        fn service_name(&self) -> &'static str {
+            "counter-demo"
+        }
+
+        fn handle_http(
+            &mut self,
+            req: &AppRequest<'_>,
+            ctx: &mut AppContext<'_, Self::Partition>,
+        ) -> AppOutcome {
+            if let Some(name) = req.path.strip_prefix("/inc/") {
+                return match ctx.route_key(name) {
+                    KeyRoute::Local(mut part) => {
+                        let (_, val) = part.mutate(None, |p| {
+                            let e = p.counts.entry(String::from(name)).or_insert(0);
+                            *e += 1;
+                            *e
+                        });
+                        AppOutcome::Respond(AppResponse::ok_json(format!("{val}").into_bytes()))
+                    }
+                    KeyRoute::Remote {
+                        tablet_id,
+                        epoch,
+                        owner_node,
+                        owner_http_addr,
+                    } => ctx.forward_or_conflict(req, tablet_id, epoch, owner_node, owner_http_addr),
+                    KeyRoute::Hydrating { .. } => {
+                        AppOutcome::Respond(AppResponse::service_unavailable("hydrating"))
+                    }
+                    KeyRoute::Unavailable => {
+                        AppOutcome::Respond(AppResponse::service_unavailable("unavailable"))
+                    }
+                };
+            }
+            if req.method == "POST" && req.path == "/checkpoint" {
+                let n = ctx.trigger_checkpoints();
+                return AppOutcome::Respond(AppResponse::ok_json(format!("{n}").into_bytes()));
+            }
+            AppOutcome::Respond(AppResponse::not_found("not_found"))
+        }
+    }
+
+    #[test]
+    fn metal_app_runs_unchanged_on_single_node_and_three_node_with_transparent_forwarding() {
+        // 1. Standalone single-node mode (zero seeds, zero S3): all keys local immediately.
+        let mut solo = SimAppCluster::<CounterApp>::single_node();
+        let solo_id = solo.leader_id().expect("standalone self-elects");
+        let r1 = solo.http(solo_id, "POST", "/inc/alpha", &[]);
+        assert_eq!(r1.status, "200 OK");
+        assert_eq!(r1.body, b"1");
+        let r2 = solo.http(solo_id, "POST", "/inc/alpha", &[]);
+        assert_eq!(r2.status, "200 OK");
+        assert_eq!(r2.body, b"2");
+
+        // 2. Same app unchanged on a 3-node cluster: send ALL requests to node-1
+        // and verify transparent cross-node forwarding + S3 hydration after crash!
+        let mut sim = SimAppCluster::<CounterApp>::three_node();
+        for name in ["a", "b", "c", "d", "e", "f", "g", "h"] {
+            let r = sim.http(1, "POST", &format!("/inc/{name}"), &[]);
+            assert_eq!(r.status, "200 OK", "transparent forward failed for {name}");
+            assert_eq!(r.body, b"1");
+        }
+        for nid in 1..=3 {
+            let _ = sim.http(nid, "POST", "/checkpoint", &[]);
+        }
+        sim.step(100);
+        assert!(sim.s3_object_count() > 0);
+
+        // Kill node-2, wait for quarantine + S3 hydration, verify every counter survives
+        // and increments to 2 via node-1 (transparently forwarding to node-3 as needed).
+        sim.kill_node(2);
+        for _ in 0..160 {
+            sim.step(25);
+        }
+        for name in ["a", "b", "c", "d", "e", "f", "g", "h"] {
+            let r = sim.http(1, "POST", &format!("/inc/{name}"), &[]);
+            assert_eq!(r.status, "200 OK", "post-failover read failed for {name}");
+            assert_eq!(r.body, b"2", "state lost on failover for {name}");
         }
     }
 }

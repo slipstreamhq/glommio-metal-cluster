@@ -10,14 +10,16 @@
 #   - Flink-style live observer Web UI (`glommio-cluster-observer`)
 #
 # Usage:
-#   ./scripts/run-qemu-cluster.sh --smoke          # automated 3->2->3 failover + S3 hydration test
+#   ./scripts/run-qemu-cluster.sh --smoke          # automated 3->2->3 failover + S3 hydration + forwarding + ACPI powerdown test
 #   ./scripts/run-qemu-cluster.sh --interactive    # keep cluster + live UI open on http://127.0.0.1:9090
+#   ./scripts/run-qemu-cluster.sh --interactive --bin glommio-metal-ticker-node
 #   ./scripts/run-qemu-cluster.sh --smoke --skip-build
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 MODE="smoke"
 SKIP_BUILD=0
+BIN_NAME="${BIN_NAME:-glommio-metal-cluster-node}"
 UI_PORT="${UI_PORT:-9090}"
 SMP_CORES="${SMP_CORES:-2}"
 ADMIN_MODE="${ADMIN_MODE:-dedicated}"
@@ -32,6 +34,7 @@ while [[ $# -gt 0 ]]; do
         --smoke) MODE="smoke"; shift ;;
         --interactive) MODE="interactive"; shift ;;
         --skip-build) SKIP_BUILD=1; shift ;;
+        --bin) BIN_NAME="$2"; shift 2 ;;
         --ui-port) UI_PORT="$2"; shift 2 ;;
         --smp) SMP_CORES="$2"; shift 2 ;;
         --admin-mode) ADMIN_MODE="$2"; shift 2 ;;
@@ -47,7 +50,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 TARGET="x86_64-unknown-uefi"
-EFI_BIN="$ROOT_DIR/crates/metal-node/target/$TARGET/release/glommio-metal-cluster-node.efi"
+EFI_BIN="$ROOT_DIR/crates/metal-node/target/$TARGET/release/${BIN_NAME}.efi"
 OBSERVER_BIN="$ROOT_DIR/target/release/glommio-cluster-observer"
 
 OVMF_BIOS=""
@@ -67,8 +70,8 @@ if [[ "$INNER_MODE" -eq 0 ]]; then
     if [[ "$SKIP_BUILD" -eq 0 ]]; then
         echo "==> Building glommio-cluster-observer (release)..."
         (cd "$ROOT_DIR" && cargo build --release -p glommio-cluster-observer)
-        echo "==> Building glommio-metal-cluster-node (release, features=qemu-exit, target=$TARGET)..."
-        (cd "$ROOT_DIR/crates/metal-node" && cargo build --release --target "$TARGET" --features qemu-exit)
+        echo "==> Building ${BIN_NAME} (release, features=qemu-exit, target=$TARGET)..."
+        (cd "$ROOT_DIR/crates/metal-node" && cargo build --release --target "$TARGET" --bin "$BIN_NAME" --features qemu-exit)
     fi
 
     if [[ ! -f "$EFI_BIN" ]]; then
@@ -150,6 +153,7 @@ PY
     unshare -r -n bash "$0" \
         "--$MODE" \
         --skip-build \
+        --bin "$BIN_NAME" \
         --ui-port "$UI_PORT" \
         --smp "$SMP_CORES" \
         --admin-mode "$ADMIN_MODE" \
@@ -211,6 +215,7 @@ qemu-system-x86_64 \\
     -nographic \\
     -vga none \\
     -serial "file:\$LOG_FILE" \\
+    -qmp "unix:$WORK_DIR/pids/node-\${NID}.qmp,server=on,wait=off" \\
     -no-reboot \\
     -device isa-debug-exit,iobase=0xf4,iosize=0x04 \\
     -device i6300esb \\
@@ -268,7 +273,12 @@ python3 "$ROOT_DIR/scripts/local-s3-imds.py" \
     --spawn-helper "$SPAWN_HELPER" \
     >"$WORK_DIR/logs/infra.log" 2>&1 &
 DAEMON_PID=$!
-sleep 0.4
+for _ in $(seq 1 50); do
+    if grep -q "\[dhcp\] listening" "$WORK_DIR/logs/infra.log" 2>/dev/null; then
+        break
+    fi
+    sleep 0.05
+done
 
 echo "==> Booting 3 bare-metal UEFI VMs (node-1=10.0.42.11, node-2=10.0.42.12, node-3=10.0.42.13)..."
 for nid in 1 2 3; do
@@ -440,7 +450,7 @@ def wait_for(desc: str, timeout_s: float, pred):
             print(open(lp, errors="replace").read()[-2500:], file=sys.stderr)
     raise AssertionError(f"timed out waiting for {desc}; last state={json.dumps(last)[:600]}")
 
-print("==> [Smoke 1/4] Waiting for 3-node Raft leader election & observer discovery...")
+print("==> [Smoke 1/5] Waiting for 3-node Raft leader election & observer discovery...")
 st1 = wait_for(
     "3 online nodes with Raft leader",
     20.0,
@@ -469,31 +479,25 @@ if admin_mode == "dedicated":
 ui_code, ui_body = http_req("GET", f"{obs_base}/")
 assert ui_code == 200 and b"Glommio Bare-Metal Cluster" in ui_body
 
-print("==> [Smoke 2/4] Writing 16 KV keys across all tablets + checkpointing to S3...")
+print("==> [Smoke 2/5] Writing 16 KV keys directly to node-1 (testing transparent cross-node HTTP forwarding) + checkpointing to S3...")
 kv_expected = {}
 node_ips = {1: "10.0.42.11", 2: "10.0.42.12", 3: "10.0.42.13", 4: "10.0.42.14"}
 
-def kv_put(key: str, val: str, preferred_nodes=(1, 2, 3, 4)):
+def kv_put_via_node1(key: str, val: str):
     for attempt in range(8):
-        for nid in preferred_nodes:
-            ip = node_ips[nid]
-            try:
-                code, body = http_req("PUT", f"http://{ip}:8080/kv/{key}", val.encode())
-                if code == 200:
-                    return json.loads(body)
-                if code == 409:
-                    info = json.loads(body)
-                    owner = info.get("owner_node")
-                    if owner in node_ips:
-                        c2, b2 = http_req("PUT", f"http://{node_ips[owner]}:8080/kv/{key}", val.encode())
-                        if c2 == 200:
-                            return json.loads(b2)
-            except Exception:
-                continue
+        try:
+            code, body = http_req("PUT", f"http://{node_ips[1]}:8080/kv/{key}", val.encode())
+            if code == 200:
+                return json.loads(body)
+            assert code != 409, f"expected transparent forwarding on node-1, got 409 for {key}: {body!r}"
+        except AssertionError:
+            raise
+        except Exception:
+            pass
         time.sleep(0.25)
-    raise AssertionError(f"failed to PUT /kv/{key}")
+    raise AssertionError(f"failed to PUT /kv/{key} via node-1")
 
-def kv_get(key: str, active_nodes):
+def kv_get_via_any(key: str, active_nodes):
     for attempt in range(16):
         for nid in active_nodes:
             ip = node_ips[nid]
@@ -501,23 +505,20 @@ def kv_get(key: str, active_nodes):
                 code, body = http_req("GET", f"http://{ip}:8080/kv/{key}")
                 if code == 200:
                     return body.decode()
-                if code == 409:
-                    info = json.loads(body)
-                    owner = info.get("owner_node")
-                    if owner in active_nodes:
-                        c2, b2 = http_req("GET", f"http://{node_ips[owner]}:8080/kv/{key}")
-                        if c2 == 200:
-                            return b2.decode()
             except Exception:
                 continue
         time.sleep(0.3)
     raise AssertionError(f"failed to GET /kv/{key} across {active_nodes}")
 
+forwarded_owners = set()
 for i in range(16):
     k = f"smoke-key-{i:02d}"
     v = f"baremetal-val-{i:02d}"
-    kv_put(k, v, (1, 2, 3))
+    res = kv_put_via_node1(k, v)
+    forwarded_owners.add(res.get("node"))
     kv_expected[k] = v
+assert len(forwarded_owners) >= 2, f"expected transparent forwarding to hit multiple owners, got {forwarded_owners}"
+print(f"    Transparent cross-node HTTP forwarding VERIFIED: all 16 PUTs sent to node-1 served by owners={sorted(forwarded_owners)}")
 
 # Trigger explicit S3 checkpoint via observer endpoint.
 cp_code, cp_body = http_req("POST", f"{obs_base}/api/checkpoint", b"")
@@ -530,7 +531,7 @@ st2 = wait_for(
 )
 print(f"    S3 bucket '{st2['s3_bucket']}' now holds {len(st2['s3_objects'])} CRC32C tablet snapshots")
 
-print("==> [Smoke 3/4] SIGKILL node-2 -> verifying SWIM quarantine, Raft failover, & S3 hydration...")
+print("==> [Smoke 3/5] SIGKILL node-2 -> verifying SWIM quarantine, Raft failover, & S3 hydration...")
 kill_code, kill_body = http_req("POST", f"{obs_base}/api/control/kill/2", b"")
 assert kill_code == 200, (kill_code, kill_body)
 
@@ -552,11 +553,11 @@ print(
 )
 
 for k, expected in kv_expected.items():
-    got = kv_get(k, (1, 3))
+    got = kv_get_via_any(k, (1, 3))
     assert got == expected, f"data mismatch after failover for {k}: got {got!r}, expected {expected!r}"
 print("    Zero data loss VERIFIED on all 16 KV keys (hydrated from S3 onto surviving bare-metal VMs)")
 
-print("==> [Smoke 4/4] Booting cold node-4 (learner) -> verifying InstallSnapshot, promotion, & S3 drain rebalance...")
+print("==> [Smoke 4/5] Booting cold node-4 (learner) -> verifying InstallSnapshot, promotion, & S3 drain rebalance...")
 sp_code, sp_body = http_req("POST", f"{obs_base}/api/control/spawn/4", b"")
 assert sp_code == 200, (sp_code, sp_body)
 
@@ -580,9 +581,48 @@ print(
 )
 
 for k, expected in kv_expected.items():
-    got = kv_get(k, (1, 3, 4))
+    got = kv_get_via_any(k, (1, 3, 4))
     assert got == expected, f"data mismatch after node-4 rebalance for {k}: got {got!r}, expected {expected!r}"
 print("    All 16 KV keys VERIFIED across {node-1, node-3, node-4} after two-phase S3 drain rebalance!")
 print(f"    Observer captured {len(st4['s3_history'])} S3 ops and {len(st4['timeline'])} cluster timeline events")
+
+print("==> [Smoke 5/5] Sending ACPI system_powerdown via QMP to node-4 -> verifying fast S5 graceful shutdown...")
+import socket as _sock
+qmp_path = os.path.join(work_dir, "pids", "node-4.qmp")
+pid4 = int(open(os.path.join(work_dir, "pids", "node-4.pid")).read().strip())
+t_pwr = time.time()
+qs = _sock.socket(_sock.AF_UNIX, _sock.SOCK_STREAM)
+qs.settimeout(3.0)
+qs.connect(qmp_path)
+_ = qs.recv(4096)
+qs.sendall(b'{"execute":"qmp_capabilities"}\n')
+_ = qs.recv(4096)
+qs.sendall(b'{"execute":"system_powerdown"}\n')
+_ = qs.recv(4096)
+qs.close()
+
+exited_s = None
+while time.time() - t_pwr < 5.0:
+    try:
+        os.kill(pid4, 0)
+    except ProcessLookupError:
+        exited_s = time.time() - t_pwr
+        break
+    # Also check zombie state (/proc/<pid>/stat state == 'Z') because spawn-vm.sh parent may not have reaped yet.
+    try:
+        stat = open(f"/proc/{pid4}/stat").read()
+        if ") Z " in stat:
+            exited_s = time.time() - t_pwr
+            break
+    except FileNotFoundError:
+        exited_s = time.time() - t_pwr
+        break
+    time.sleep(0.05)
+
+log4 = open(os.path.join(work_dir, "logs", "node-4.serial.log"), errors="replace").read()
+assert exited_s is not None, f"node-4 did not power off within 5s after ACPI system_powerdown; log tail:\n{log4[-800:]}"
+assert "ACPI power button pressed" in log4, f"missing ACPI power button log in node-4:\n{log4[-800:]}"
+assert "clean ACPI/PSCI shutdown complete -> power off" in log4, f"missing clean S5 poweroff log in node-4:\n{log4[-800:]}"
+print(f"    Fast ACPI S5 shutdown VERIFIED: node-4 flushed state and powered off cleanly in {exited_s*1000:.0f} ms!")
 print("==> GLOMMIO_METAL_CLUSTER_QEMU_SMOKE_PASS")
 PY

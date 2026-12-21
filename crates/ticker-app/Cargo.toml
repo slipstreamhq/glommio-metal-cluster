@@ -1,0 +1,16 @@
+[package]
+name                   = "glommio-metal-ticker-app"
+version.workspace      = true
+edition.workspace      = true
+rust-version.workspace = true
+license.workspace      = true
+authors.workspace      = true
+repository.workspace   = true
+description            = "Pure-Rust #![no_std], #![forbid(unsafe_code)] clustered Top-10 stock ticker MetalApp showcase that runs unchanged on 1 standalone node or a 3-AZ AWS Raft/S3 cluster."
+
+[features]
+default = ["std"]
+std     = ["glommio-metal-cluster-core/std"]
+
+[dependencies]
+glommio-metal-cluster-core = { path = "../cluster-core", default-features = false }

@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/cluster-inspect",
     "crates/cluster-core",
+    "crates/ticker-app",
     "crates/observer",
 ]
 exclude = [

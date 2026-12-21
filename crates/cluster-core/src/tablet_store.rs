@@ -1,7 +1,10 @@
-//! Pure `#![no_std]` virtual-tablet key-value data store with `journal-core`
-//! CRC32C snapshot encoding/decoding for S3 checkpointing and cold-node hydration.
+//! Pure `#![no_std]` generic virtual-tablet state store ([`PartitionState`],
+//! [`TabletData`], [`TabletStore`]) with `journal-core` CRC32C snapshot
+//! encoding/decoding for S3 checkpointing and cold-node hydration, plus the
+//! built-in [`KvPartition`] key-value partition implementation.
 
 use alloc::{collections::BTreeMap, format, string::String, vec::Vec};
+use core::fmt;
 
 use journal_core::{decode_snapshot, encode_snapshot};
 
@@ -11,11 +14,73 @@ const MAX_TABLET_KEYS: usize = 4096;
 const MAX_KEY_BYTES: usize = 256;
 const MAX_VAL_BYTES: usize = 16 * 1024;
 
-/// Local in-memory state of one hosted virtual tablet (`0..num_tablets`).
+/// User-defined per-virtual-tablet partition state that can be durably
+/// snapshotted to S3 via `journal-core` CRC32C framing and hydrated onto cold
+/// or replacement cluster nodes.
+///
+/// Makes zero assumptions about any actor framework: plain Rust structs,
+/// key-value maps, order books, caches, or `actor-core` actor registries all
+/// implement this trait directly.
+pub trait PartitionState: Default + fmt::Debug + 'static {
+    /// Encodes this partition's durable state into `out`.
+    fn encode_snapshot(&self, out: &mut Vec<u8>);
+
+    /// Decodes a previously encoded snapshot payload.
+    fn decode_snapshot(bytes: &[u8]) -> Result<Self, &'static str>;
+
+    /// Number of logical keys or entities currently held in this partition
+    /// (surfaced in `glommio-cluster-observer` and Prometheus metrics).
+    fn item_count(&self) -> u64 {
+        0
+    }
+}
+
+/// Built-in key-value partition state (`BTreeMap<String, Vec<u8>>`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct TabletData {
+pub struct KvPartition {
     /// Stored key-value entries belonging to this virtual tablet.
     pub entries: BTreeMap<String, Vec<u8>>,
+}
+
+impl KvPartition {
+    /// Inserts or updates `(key, value)`.
+    pub fn put(&mut self, key: String, value: Vec<u8>) {
+        self.entries.insert(key, value);
+    }
+
+    /// Reads `key` if present.
+    #[must_use]
+    pub fn get(&self, key: &str) -> Option<&[u8]> {
+        self.entries.get(key).map(Vec::as_slice)
+    }
+
+    /// Removes `key` if present.
+    pub fn remove(&mut self, key: &str) -> Option<Vec<u8>> {
+        self.entries.remove(key)
+    }
+}
+
+impl PartitionState for KvPartition {
+    fn encode_snapshot(&self, out: &mut Vec<u8>) {
+        encode_entries_payload(&self.entries, out);
+    }
+
+    fn decode_snapshot(bytes: &[u8]) -> Result<Self, &'static str> {
+        Ok(Self {
+            entries: decode_entries_payload(bytes)?,
+        })
+    }
+
+    fn item_count(&self) -> u64 {
+        self.entries.len() as u64
+    }
+}
+
+/// Local in-memory state of one hosted virtual tablet (`0..num_tablets`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TabletData<P: PartitionState = KvPartition> {
+    /// Application-defined partition state for this virtual tablet.
+    pub state: P,
     /// Monotonic mutation sequence number for this tablet.
     pub lsn: u64,
     /// `true` if mutated since the last successful S3 checkpoint.
@@ -31,12 +96,18 @@ pub struct TabletData {
 }
 
 /// Collection of locally hosted virtual tablets keyed by `tablet_id`.
-#[derive(Clone, Debug, Default)]
-pub struct TabletStore {
-    tablets: BTreeMap<u32, TabletData>,
+#[derive(Clone, Debug)]
+pub struct TabletStore<P: PartitionState = KvPartition> {
+    tablets: BTreeMap<u32, TabletData<P>>,
 }
 
-impl TabletStore {
+impl<P: PartitionState> Default for TabletStore<P> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<P: PartitionState> TabletStore<P> {
     /// Creates an empty [`TabletStore`].
     #[must_use]
     pub const fn new() -> Self {
@@ -48,32 +119,24 @@ impl TabletStore {
     /// Borrows the state for `tablet_id`, if hosted locally.
     #[inline]
     #[must_use]
-    pub fn get_tablet(&self, tablet_id: u32) -> Option<&TabletData> {
+    pub fn get_tablet(&self, tablet_id: u32) -> Option<&TabletData<P>> {
         self.tablets.get(&tablet_id)
     }
 
     /// Mutably borrows or initializes local state for `tablet_id`.
     #[inline]
-    pub fn tablet_mut(&mut self, tablet_id: u32) -> &mut TabletData {
+    pub fn tablet_mut(&mut self, tablet_id: u32) -> &mut TabletData<P> {
         self.tablets.entry(tablet_id).or_default()
     }
 
-    /// Inserts or updates `(key, value)` in `tablet_id`, returning the new `lsn`.
-    pub fn put(&mut self, tablet_id: u32, key: String, value: Vec<u8>) -> u64 {
+    /// Mutates `tablet_id`'s partition state, advancing its `lsn` and marking
+    /// it dirty for the next S3 checkpoint.
+    pub fn mutate<R>(&mut self, tablet_id: u32, f: impl FnOnce(&mut P) -> R) -> (u64, R) {
         let t = self.tablet_mut(tablet_id);
-        t.entries.insert(key, value);
+        let res = f(&mut t.state);
         t.lsn = t.lsn.saturating_add(1);
         t.dirty = true;
-        t.lsn
-    }
-
-    /// Reads `key` from `tablet_id`.
-    #[must_use]
-    pub fn get(&self, tablet_id: u32, key: &str) -> Option<&[u8]> {
-        self.tablets
-            .get(&tablet_id)
-            .and_then(|t| t.entries.get(key))
-            .map(Vec::as_slice)
+        (t.lsn, res)
     }
 
     /// Marks `tablet_id` as currently hydrating from S3.
@@ -87,8 +150,8 @@ impl TabletStore {
         self.tablets.remove(&tablet_id);
     }
 
-    /// Returns all currently hosted `(tablet_id, &TabletData)` entries.
-    pub fn iter(&self) -> impl Iterator<Item = (u32, &TabletData)> {
+    /// Returns all currently hosted `(tablet_id, &TabletData<P>)` entries.
+    pub fn iter(&self) -> impl Iterator<Item = (u32, &TabletData<P>)> {
         self.tablets.iter().map(|(&id, data)| (id, data))
     }
 
@@ -96,9 +159,16 @@ impl TabletStore {
     #[must_use]
     pub fn encode_tablet_snapshot(&self, tablet_id: u32) -> (u64, Vec<u8>) {
         let persistence_id = format!("tablet-{tablet_id:04}");
-        let (lsn, payload) = match self.tablets.get(&tablet_id) {
-            Some(t) => (t.lsn, encode_entries_payload(&t.entries)),
-            None => (0, encode_entries_payload(&BTreeMap::new())),
+        let mut payload = Vec::new();
+        let lsn = match self.tablets.get(&tablet_id) {
+            Some(t) => {
+                t.state.encode_snapshot(&mut payload);
+                t.lsn
+            }
+            None => {
+                P::default().encode_snapshot(&mut payload);
+                0
+            }
         };
         let mut out = Vec::with_capacity(64 + payload.len());
         let _ = encode_snapshot(
@@ -124,10 +194,10 @@ impl TabletStore {
     ) -> Result<u64, &'static str> {
         let decoded = decode_snapshot(raw_snapshot, MAX_TABLET_SNAPSHOT_BYTES)
             .map_err(|_| "corrupt tablet snapshot CRC32C")?;
-        let entries = decode_entries_payload(decoded.payload)?;
+        let state = P::decode_snapshot(decoded.payload)?;
         let lsn = decoded.seq_nr;
         let t = self.tablet_mut(tablet_id);
-        t.entries = entries;
+        t.state = state;
         t.lsn = lsn;
         t.dirty = false;
         t.hydrating = false;
@@ -135,6 +205,21 @@ impl TabletStore {
         t.last_s3_key = s3_key;
         t.last_s3_etag = s3_etag;
         Ok(lsn)
+    }
+}
+
+impl TabletStore<KvPartition> {
+    /// Inserts or updates `(key, value)` in `tablet_id`, returning the new `lsn`.
+    pub fn put(&mut self, tablet_id: u32, key: String, value: Vec<u8>) -> u64 {
+        self.mutate(tablet_id, |kv| kv.put(key, value)).0
+    }
+
+    /// Reads `key` from `tablet_id`.
+    #[must_use]
+    pub fn get(&self, tablet_id: u32, key: &str) -> Option<&[u8]> {
+        self.tablets
+            .get(&tablet_id)
+            .and_then(|t| t.state.get(key))
     }
 }
 
@@ -152,8 +237,8 @@ pub fn tablet_snapshot_key(cluster_name: &str, tablet_id: u32, epoch: u64, lsn: 
     )
 }
 
-fn encode_entries_payload(entries: &BTreeMap<String, Vec<u8>>) -> Vec<u8> {
-    let mut out = Vec::with_capacity(64 + entries.len() * 32);
+fn encode_entries_payload(entries: &BTreeMap<String, Vec<u8>>, out: &mut Vec<u8>) {
+    out.reserve(8 + entries.len() * 32);
     out.extend_from_slice(&TABLET_SNAP_MAGIC);
     out.extend_from_slice(&(entries.len() as u32).to_le_bytes());
     for (k, v) in entries {
@@ -163,7 +248,6 @@ fn encode_entries_payload(entries: &BTreeMap<String, Vec<u8>>) -> Vec<u8> {
         out.extend_from_slice(&(v.len() as u32).to_le_bytes());
         out.extend_from_slice(v);
     }
-    out
 }
 
 fn decode_entries_payload(raw: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, &'static str> {
