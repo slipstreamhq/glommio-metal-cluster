@@ -5,8 +5,8 @@ Cargo.lock
 *.img
 *.efi
 infra/tofu/.terraform/
-infra/tofu/*.tfstate
-infra/tofu/*.tfstate.*
+*.tfstate
+*.tfstate.*
 infra/tofu/terraform.tfvars
 infra/tofu/*.tfvars.json
 infra/tofu/.terraform.lock.hcl
