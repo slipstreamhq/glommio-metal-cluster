@@ -1,0 +1,446 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Glommio Bare-Metal Cluster Observer</title>
+<style>
+  :root {
+    --bg: #0b101b;
+    --panel: #131b2c;
+    --panel2: #182238;
+    --border: #253351;
+    --text: #e6edf7;
+    --muted: #8b9bb8;
+    --green: #22c55e;
+    --amber: #f59e0b;
+    --red: #ef4444;
+    --blue: #38bdf8;
+    --purple: #a78bfa;
+    --teal: #14b8a6;
+    --pink: #f472b6;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+    background: var(--bg); color: var(--text); font-size: 13px;
+  }
+  header {
+    display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px;
+    padding: 12px 20px; background: var(--panel); border-bottom: 1px solid var(--border);
+  }
+  .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 16px; }
+  .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--green); box-shadow: 0 0 8px var(--green); }
+  .dot.off { background: var(--red); box-shadow: 0 0 8px var(--red); }
+  .kpis { display: flex; flex-wrap: wrap; gap: 10px; }
+  .kpi {
+    background: var(--panel2); border: 1px solid var(--border); border-radius: 8px;
+    padding: 6px 11px; display: flex; flex-direction: column; min-width: 96px;
+  }
+  .kpi .lbl { font-size: 10px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); }
+  .kpi .val { font-size: 15px; font-weight: 700; margin-top: 2px; }
+  .controls { display: flex; gap: 8px; flex-wrap: wrap; }
+  button {
+    background: #1e2d4d; color: var(--text); border: 1px solid #354c7a; border-radius: 6px;
+    padding: 6px 12px; cursor: pointer; font-weight: 600; font-size: 12px;
+  }
+  button:hover { background: #29406d; }
+  button.danger { background: #4c1d24; border-color: #991b1b; color: #fecaca; }
+  button.danger:hover { background: #7f1d1d; }
+  button.accent { background: #0f4c5c; border-color: #0891b2; color: #cffafe; }
+  button.accent:hover { background: #155e75; }
+  main { padding: 16px 20px; display: grid; gap: 16px; max-width: 1600px; margin: 0 auto; }
+  .grid-2 { display: grid; grid-template-columns: 1.25fr 1fr; gap: 16px; }
+  @media (max-width: 1100px) { .grid-2 { grid-template-columns: 1fr; } }
+  .card {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 10px;
+    overflow: hidden;
+  }
+  .card-hdr {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 10px 14px; background: var(--panel2); border-bottom: 1px solid var(--border);
+    font-weight: 700; font-size: 13px;
+  }
+  .card-body { padding: 14px; }
+  .nodes-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); gap: 12px; }
+  .node-card {
+    background: var(--panel2); border: 1px solid var(--border); border-left: 4px solid var(--blue);
+    border-radius: 8px; padding: 11px; display: flex; flex-direction: column; gap: 6px;
+  }
+  .node-card.offline { opacity: 0.6; border-left-color: var(--red) !important; }
+  .node-top { display: flex; justify-content: space-between; align-items: center; }
+  .badge {
+    display: inline-block; padding: 2px 7px; border-radius: 999px; font-size: 10px;
+    font-weight: 700; text-transform: uppercase; letter-spacing: .04em;
+  }
+  .b-leader { background: #14532d; color: #86efac; }
+  .b-follower { background: #1e3a5f; color: #93c5fd; }
+  .b-offline { background: #450a0a; color: #fca5a5; }
+  .b-alive { background: #064e3b; color: #6ee7b7; }
+  .b-suspect { background: #451a03; color: #fcd34d; }
+  .b-quarantined { background: #450a0a; color: #f87171; }
+  .meta-row { display: flex; justify-content: space-between; color: var(--muted); font-size: 11px; }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  .tablet-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(122px, 1fr)); gap: 8px; }
+  .tablet {
+    background: var(--panel2); border: 1px solid var(--border); border-top: 3px solid var(--blue);
+    border-radius: 7px; padding: 8px; transition: transform .2s ease, border-color .2s ease;
+  }
+  .tablet.draining { animation: pulseAmber 1s infinite; border-color: var(--amber); }
+  .tablet.hydrating { animation: pulseBlue 1s infinite; border-color: var(--blue); }
+  @keyframes pulseAmber { 0%,100% { box-shadow: 0 0 0 0 rgba(245,158,11,.5); } 50% { box-shadow: 0 0 12px 2px rgba(245,158,11,.45); } }
+  @keyframes pulseBlue { 0%,100% { box-shadow: 0 0 0 0 rgba(56,189,248,.5); } 50% { box-shadow: 0 0 12px 2px rgba(56,189,248,.45); } }
+  .t-id { font-weight: 700; display: flex; justify-content: space-between; align-items: center; }
+  .t-sub { font-size: 11px; color: var(--muted); margin-top: 3px; }
+  svg.topo { width: 100%; height: 260px; display: block; background: #0d1424; border-radius: 8px; }
+  .scroll { max-height: 270px; overflow-y: auto; }
+  table { width: 100%; border-collapse: collapse; font-size: 12px; }
+  th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid #1e2a44; }
+  th { color: var(--muted); font-weight: 600; font-size: 11px; position: sticky; top: 0; background: var(--panel); }
+  .ev-kind { font-weight: 700; text-transform: uppercase; font-size: 10px; }
+  .k-migration { color: var(--amber); }
+  .k-s3 { color: var(--teal); }
+  .k-raft { color: var(--purple); }
+  .k-swim { color: var(--blue); }
+  .k-observer, .k-topology { color: var(--pink); }
+  .k-boot { color: var(--green); }
+  .ok { color: var(--green); } .err { color: var(--red); }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <span id="connDot" class="dot"></span>
+    <span>Glommio Bare-Metal Cluster Observer</span>
+    <span id="clusterName" class="badge b-follower">connecting</span>
+  </div>
+  <div class="kpis">
+    <div class="kpi"><span class="lbl">Raft Leader</span><span id="kpiLeader" class="val">-</span></div>
+    <div class="kpi"><span class="lbl">Raft Term</span><span id="kpiTerm" class="val">0</span></div>
+    <div class="kpi"><span class="lbl">Voters</span><span id="kpiVoters" class="val">-</span></div>
+    <div class="kpi"><span class="lbl">Topo Epoch</span><span id="kpiEpoch" class="val">0</span></div>
+    <div class="kpi"><span class="lbl">Migrating</span><span id="kpiMig" class="val">0</span></div>
+    <div class="kpi"><span class="lbl">S3 Objects</span><span id="kpiS3" class="val">0</span></div>
+  </div>
+  <div class="controls">
+    <button class="accent" onclick="postAction('/api/write-batch')">Write 16 Keys</button>
+    <button onclick="postAction('/api/checkpoint')">S3 Checkpoint Now</button>
+    <button id="btnSpawn" style="display:none" class="accent" onclick="spawnNextNode()">+ Spawn Node</button>
+  </div>
+</header>
+
+<main>
+  <div class="grid-2">
+    <div class="card">
+      <div class="card-hdr">
+        <span>Live Cluster Topology &amp; S3 Data Flow</span>
+        <span id="s3Banner" class="mono" style="color:var(--muted);font-size:11px"></span>
+      </div>
+      <div class="card-body">
+        <svg id="topoSvg" class="topo" viewBox="0 0 700 260"></svg>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-hdr">
+        <span>Cluster Nodes (SWIM + Raft + NVMe WAL)</span>
+        <span id="adminInfo" class="mono" style="color:var(--muted);font-size:11px"></span>
+      </div>
+      <div class="card-body">
+        <div id="nodesGrid" class="nodes-grid"></div>
+      </div>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="card-hdr">
+      <span>Virtual Tablet Partition Map (Lease-Fenced Ownership &amp; Migration)</span>
+      <span id="tabletLegend" style="font-size:11px;color:var(--muted)"></span>
+    </div>
+    <div class="card-body">
+      <div id="tabletGrid" class="tablet-grid"></div>
+    </div>
+  </div>
+
+  <div class="grid-2">
+    <div class="card">
+      <div class="card-hdr">
+        <span>S3 Bucket Snapshot Objects</span>
+        <span id="s3Bytes" class="mono" style="color:var(--muted);font-size:11px"></span>
+      </div>
+      <div class="card-body scroll">
+        <table>
+          <thead><tr><th>Tablet</th><th>Object Key</th><th>Size</th><th>ETag</th></tr></thead>
+          <tbody id="s3ObjBody"></tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-hdr">
+        <span>Live S3 Transfer Feed (PUT Checkpoints &amp; GET Hydrations)</span>
+      </div>
+      <div class="card-body scroll">
+        <table>
+          <thead><tr><th>Node</th><th>Op</th><th>Tablet</th><th>Key</th><th>Bytes</th><th>ms</th></tr></thead>
+          <tbody id="s3OpsBody"></tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+
+  <div class="grid-2">
+    <div class="card">
+      <div class="card-hdr"><span>Cluster Event Timeline</span></div>
+      <div class="card-body scroll">
+        <table>
+          <thead><tr><th>Time</th><th>Node</th><th>Kind</th><th>Event</th></tr></thead>
+          <tbody id="timelineBody"></tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="card" id="awsCard" style="display:none">
+      <div class="card-hdr"><span>AWS EC2 Instances (Live Control Plane)</span></div>
+      <div class="card-body scroll">
+        <table>
+          <thead><tr><th>Instance</th><th>Type</th><th>AZ</th><th>State</th><th>Private IP</th></tr></thead>
+          <tbody id="awsBody"></tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+</main>
+
+<script>
+const PALETTE = ['#38bdf8','#22c55e','#a78bfa','#f59e0b','#f472b6','#14b8a6','#fb7185','#60a5fa'];
+function nodeColor(id) { return PALETTE[(id - 1 + PALETTE.length) % PALETTE.length]; }
+let lastState = null;
+
+function fmtTime(ms) {
+  const d = new Date(ms);
+  return d.toISOString().slice(11, 23);
+}
+function fmtBytes(b) {
+  if (b < 1024) return b + ' B';
+  if (b < 1024*1024) return (b/1024).toFixed(1) + ' KiB';
+  return (b/(1024*1024)).toFixed(2) + ' MiB';
+}
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+}
+
+async function postAction(path) {
+  try { await fetch(path, { method: 'POST' }); } catch (e) { console.error(e); }
+}
+
+async function spawnNextNode() {
+  const ids = (lastState?.nodes || []).map(n => n.node_id);
+  let nextId = 4;
+  while (ids.includes(nextId) && nextId < 16) nextId++;
+  await postAction('/api/control/spawn/' + nextId);
+}
+
+function renderTopoSvg(st) {
+  const svg = document.getElementById('topoSvg');
+  const nodes = st.nodes || [];
+  const cx = 230, cy = 130, r = 82;
+  const pos = {};
+  nodes.forEach((n, idx) => {
+    const ang = (2 * Math.PI * idx / Math.max(nodes.length, 1)) - Math.PI / 2;
+    pos[n.node_id] = { x: cx + r * Math.cos(ang), y: cy + r * Math.sin(ang) };
+  });
+  const s3Pos = { x: 565, y: 130 };
+  let out = '';
+
+  // Gossip mesh lines
+  for (let i = 0; i < nodes.length; i++) {
+    for (let j = i + 1; j < nodes.length; j++) {
+      const a = pos[nodes[i].node_id], b = pos[nodes[j].node_id];
+      const bothUp = nodes[i].online && nodes[j].online;
+      out += `<line x1="${a.x}" y1="${a.y}" x2="${b.x}" y2="${b.y}" stroke="${bothUp ? '#243554' : '#3b1d24'}" stroke-width="1.5" stroke-dasharray="${bothUp ? '' : '4 4'}"/>`;
+    }
+  }
+
+  // Active migration arrows between nodes
+  (st.tablets || []).forEach(t => {
+    if (t.state === 'Draining' && t.migrating_to && pos[t.owner_node] && pos[t.migrating_to]) {
+      const a = pos[t.owner_node], b = pos[t.migrating_to];
+      out += `<line x1="${a.x}" y1="${a.y}" x2="${b.x}" y2="${b.y}" stroke="#f59e0b" stroke-width="3" stroke-dasharray="6 4"/>`;
+    }
+  });
+
+  // Recent S3 flow lines (last 6s)
+  const cutoff = (st.ts_unix_ms || 0) - 6000;
+  const activeS3Nodes = new Map();
+  (st.s3_history || []).forEach(op => {
+    if (op.ts_unix_ms >= cutoff && !activeS3Nodes.has(op.node_id)) {
+      activeS3Nodes.set(op.node_id, op.op);
+    }
+  });
+  nodes.forEach(n => {
+    const p = pos[n.node_id];
+    const recentOp = activeS3Nodes.get(n.node_id);
+    const col = recentOp === 'PUT' ? '#14b8a6' : recentOp === 'GET' ? '#38bdf8' : '#1e2c45';
+    const w = recentOp ? 2.8 : 1;
+    out += `<line x1="${p.x}" y1="${p.y}" x2="${s3Pos.x - 44}" y2="${s3Pos.y}" stroke="${col}" stroke-width="${w}" stroke-dasharray="${recentOp ? '5 3' : '2 5'}"/>`;
+  });
+
+  // S3 Bucket Cylinder
+  const totalBytes = (st.s3_objects || []).reduce((acc, o) => acc + o.size, 0);
+  out += `<g transform="translate(${s3Pos.x}, ${s3Pos.y})">
+    <ellipse cx="0" cy="-36" rx="46" ry="13" fill="#0f3a47" stroke="#14b8a6" stroke-width="2"/>
+    <rect x="-46" y="-36" width="92" height="72" fill="#0d2c38" stroke="#14b8a6" stroke-width="2"/>
+    <ellipse cx="0" cy="36" rx="46" ry="13" fill="#0d2c38" stroke="#14b8a6" stroke-width="2"/>
+    <ellipse cx="0" cy="-36" rx="46" ry="13" fill="#134e5e" stroke="#14b8a6" stroke-width="2"/>
+    <text x="0" y="-4" text-anchor="middle" fill="#e6edf7" font-weight="700" font-size="12">S3 Bucket</text>
+    <text x="0" y="13" text-anchor="middle" fill="#5eead4" font-size="11">${(st.s3_objects||[]).length} objs</text>
+    <text x="0" y="27" text-anchor="middle" fill="#8b9bb8" font-size="10">${fmtBytes(totalBytes)}</text>
+  </g>`;
+
+  // Cluster Nodes
+  nodes.forEach(n => {
+    const p = pos[n.node_id];
+    const snap = n.snapshot;
+    const isLeader = n.online && snap?.raft?.role === 'Leader';
+    const owned = (st.tablets || []).filter(t => t.owner_node === n.node_id).length;
+    const fill = n.online ? '#152238' : '#2d1218';
+    const stroke = n.online ? nodeColor(n.node_id) : '#ef4444';
+    out += `<g transform="translate(${p.x}, ${p.y})">
+      <circle r="30" fill="${fill}" stroke="${stroke}" stroke-width="${isLeader ? 3.5 : 2}"/>
+      <text x="0" y="-6" text-anchor="middle" fill="#e6edf7" font-weight="700" font-size="12">N${n.node_id}</text>
+      <text x="0" y="8" text-anchor="middle" fill="${isLeader ? '#86efac' : '#8b9bb8'}" font-size="10">${n.online ? (isLeader ? 'LEADER' : 'FOLLOWER') : 'OFFLINE'}</text>
+      <text x="0" y="21" text-anchor="middle" fill="#cbd5e1" font-size="10">${owned} tab</text>
+    </g>`;
+  });
+
+  svg.innerHTML = out;
+}
+
+function render(st) {
+  lastState = st;
+  document.getElementById('clusterName').textContent = st.cluster_name || 'cluster';
+  document.getElementById('kpiLeader').textContent = st.leader_id ? ('node-' + st.leader_id) : 'none';
+  document.getElementById('kpiTerm').textContent = st.raft_term;
+  document.getElementById('kpiVoters').textContent = (st.raft_voters || []).map(v => 'N' + v).join(', ') || '-';
+  document.getElementById('kpiEpoch').textContent = st.topology_epoch;
+  const migCount = (st.tablets || []).filter(t => t.state !== 'Active').length;
+  document.getElementById('kpiMig').textContent = migCount;
+  document.getElementById('kpiS3').textContent = (st.s3_objects || []).length;
+  document.getElementById('s3Banner').textContent = st.s3_bucket ? `${st.s3_endpoint}/${st.s3_bucket}` : 'S3 disabled';
+  document.getElementById('adminInfo').textContent = `prefix: ${st.admin_prefix}`;
+  document.getElementById('btnSpawn').style.display = st.control_enabled ? 'inline-block' : 'none';
+
+  renderTopoSvg(st);
+
+  // Nodes Grid
+  const ng = document.getElementById('nodesGrid');
+  ng.innerHTML = (st.nodes || []).map(n => {
+    const s = n.snapshot;
+    const role = !n.online ? 'OFFLINE' : (s?.raft?.role || 'UNKNOWN');
+    const roleCls = !n.online ? 'b-offline' : (role === 'Leader' ? 'b-leader' : 'b-follower');
+    const owned = (st.tablets || []).filter(t => t.owner_node === n.node_id).length;
+    const killBtn = st.control_enabled && n.online
+      ? `<button class="danger" style="padding:3px 8px;font-size:10px" onclick="postAction('/api/control/kill/${n.node_id}')">Kill -9</button>`
+      : (st.control_enabled && !n.online
+        ? `<button class="accent" style="padding:3px 8px;font-size:10px" onclick="postAction('/api/control/spawn/${n.node_id}')">Restart</button>`
+        : '');
+    return `<div class="node-card ${n.online ? '' : 'offline'}" style="border-left-color:${nodeColor(n.node_id)}">
+      <div class="node-top">
+        <strong>node-${n.node_id} <span class="mono" style="color:var(--muted);font-weight:400">${esc(s?.ipv4 || '')}</span></strong>
+        <span class="badge ${roleCls}">${esc(role)}</span>
+      </div>
+      <div class="meta-row"><span>Arch / NIC</span><span class="mono">${esc(s?.arch || '-')} / ${esc(s?.nic_driver || '-')}</span></div>
+      <div class="meta-row"><span>AZ / Cores</span><span class="mono">${esc(s?.az || '-')} / ${s?.cores || 0}c</span></div>
+      <div class="meta-row"><span>Tablets / Commit</span><span class="mono">${owned} / idx ${s?.raft?.commit_index || 0}</span></div>
+      <div class="meta-row"><span>NVMe WAL / FUA</span><span class="mono">${s?.nvme?.wal_frames || 0}f (${s?.nvme?.last_fua_us || 0} us)</span></div>
+      <div class="meta-row"><span>Poll / Uptime</span><span class="mono">${n.poll_latency_ms}ms / ${Math.floor((s?.uptime_ms||0)/1000)}s</span></div>
+      ${killBtn ? `<div style="margin-top:4px;text-align:right">${killBtn}</div>` : ''}
+    </div>`;
+  }).join('');
+
+  // Tablets Grid
+  const tg = document.getElementById('tabletGrid');
+  const counts = {};
+  (st.tablets || []).forEach(t => { counts[t.owner_node] = (counts[t.owner_node] || 0) + 1; });
+  document.getElementById('tabletLegend').textContent = Object.entries(counts)
+    .map(([nid, c]) => `N${nid}: ${c}`).join('  |  ');
+  tg.innerHTML = (st.tablets || []).map(t => {
+    const cls = t.state === 'Draining' ? 'draining' : (t.state === 'Hydrating' ? 'hydrating' : '');
+    const stateTxt = t.state === 'Draining' && t.migrating_to
+      ? `DRAIN -> N${t.migrating_to}` : t.state.toUpperCase();
+    return `<div class="tablet ${cls}" style="border-top-color:${nodeColor(t.owner_node)}">
+      <div class="t-id">
+        <span class="mono">T${String(t.tablet_id).padStart(2,'0')}</span>
+        <span style="color:${nodeColor(t.owner_node)};font-size:11px">N${t.owner_node}</span>
+      </div>
+      <div class="t-sub mono">ep=${t.epoch} lsn=${t.lsn}</div>
+      <div class="t-sub mono">keys=${t.key_count} ${t.last_s3_key ? 'S3:ok' : ''}</div>
+      <div class="t-sub" style="color:${t.state==='Active' ? 'var(--green)' : 'var(--amber)'};font-weight:700">${esc(stateTxt)}</div>
+    </div>`;
+  }).join('');
+
+  // S3 Bucket Objects
+  const totalS3Bytes = (st.s3_objects || []).reduce((a, o) => a + o.size, 0);
+  document.getElementById('s3Bytes').textContent = st.s3_error
+    ? ('ERR: ' + st.s3_error)
+    : `${(st.s3_objects||[]).length} snapshots (${fmtBytes(totalS3Bytes)})`;
+  document.getElementById('s3ObjBody').innerHTML = (st.s3_objects || []).slice(0, 60).map(o => `<tr>
+    <td class="mono">${o.tablet_id !== null && o.tablet_id !== undefined ? ('T' + String(o.tablet_id).padStart(2,'0')) : '-'}</td>
+    <td class="mono">${esc(o.key)}</td>
+    <td class="mono">${fmtBytes(o.size)}</td>
+    <td class="mono" style="color:var(--muted)">${esc((o.etag || '').slice(0, 14))}</td>
+  </tr>`).join('');
+
+  // S3 Ops Feed
+  document.getElementById('s3OpsBody').innerHTML = (st.s3_history || []).slice(0, 50).map(o => `<tr>
+    <td class="mono" style="color:${nodeColor(o.node_id)}">N${o.node_id}</td>
+    <td class="mono ${o.ok ? 'ok' : 'err'}">${esc(o.op)}</td>
+    <td class="mono">${o.tablet_id !== null && o.tablet_id !== undefined ? ('T' + String(o.tablet_id).padStart(2,'0')) : '-'}</td>
+    <td class="mono">${esc(o.key.split('/').slice(-2).join('/'))}</td>
+    <td class="mono">${fmtBytes(o.bytes)}</td>
+    <td class="mono">${o.latency_ms}</td>
+  </tr>`).join('');
+
+  // Timeline
+  document.getElementById('timelineBody').innerHTML = (st.timeline || []).slice(0, 80).map(ev => `<tr>
+    <td class="mono" style="color:var(--muted)">${fmtTime(ev.ts_unix_ms)}</td>
+    <td class="mono" style="color:${nodeColor(ev.node_id)}">N${ev.node_id}</td>
+    <td><span class="ev-kind k-${esc(ev.kind)}">${esc(ev.kind)}</span></td>
+    <td>${esc(ev.message)}</td>
+  </tr>`).join('');
+
+  // Optional AWS EC2 table
+  const awsCard = document.getElementById('awsCard');
+  if ((st.aws_instances || []).length > 0) {
+    awsCard.style.display = 'block';
+    document.getElementById('awsBody').innerHTML = st.aws_instances.map(i => `<tr>
+      <td class="mono">${esc(i.instance_id)}</td>
+      <td class="mono">${esc(i.instance_type)}</td>
+      <td class="mono">${esc(i.az)}</td>
+      <td>${esc(i.state)}</td>
+      <td class="mono">${esc(i.private_ip)}</td>
+    </tr>`).join('');
+  } else {
+    awsCard.style.display = 'none';
+  }
+}
+
+function connectStream() {
+  const dot = document.getElementById('connDot');
+  const es = new EventSource('/api/stream');
+  es.onopen = () => dot.classList.remove('off');
+  es.onmessage = (e) => {
+    dot.classList.remove('off');
+    try { render(JSON.parse(e.data)); } catch (_) {}
+  };
+  es.onerror = () => {
+    dot.classList.add('off');
+    es.close();
+    setTimeout(connectStream, 1000);
+  };
+}
+connectStream();
+</script>
+</body>
+</html>

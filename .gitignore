@@ -1,0 +1,6 @@
+/target/
+/crates/metal-node/target/
+/dist/
+Cargo.lock
+*.img
+*.efi

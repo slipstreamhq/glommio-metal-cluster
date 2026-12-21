@@ -1,0 +1,37 @@
+[package]
+name         = "glommio-metal-cluster-node"
+version      = "0.1.0"
+edition      = "2024"
+rust-version = "1.100"
+license      = "Apache-2.0 OR MIT"
+description  = "Pure-Rust bare-metal UEFI unikernel cluster node combining SWIM gossip, Raft topology consensus, two-phase virtual-tablet migration, NVMe WAL, S3 checkpoints/hydration, and configurable admin inspection."
+repository   = "https://github.com/slipstreamhq/glommio-metal-cluster"
+publish      = false
+
+[features]
+default   = []
+# Enables GET /shutdown -> isa-debug-exit (0x10) for local QEMU automated tests.
+# Never enable this feature in production or AWS EC2 images.
+qemu-exit = []
+
+[dependencies]
+glommio-cluster-inspect = { path = "../cluster-inspect", default-features = false }
+glommio-metal-cluster-core = { path = "../cluster-core", default-features = false }
+glommio-metal-drivers = { git = "https://github.com/slipstreamhq/glommio-metal-drivers.git", rev = "a5e47e5", features = ["runtime"] }
+glommio-metal-hal = { git = "https://github.com/slipstreamhq/glommio-metal-hal.git", rev = "c2acd21", default-features = false, features = ["alloc"] }
+glommio-metal-net = { git = "https://github.com/slipstreamhq/glommio-metal-net.git", rev = "44222ab", features = ["metal-net", "http", "http-client", "aws-s3"] }
+glommio-metal-runtime = { git = "https://github.com/slipstreamhq/glommio-metal-runtime.git", rev = "08f5082", features = ["shardheap"] }
+journal-core = { git = "https://github.com/slipstreamhq/journal-core.git", rev = "1a9ab33", default-features = false }
+# Force pure-software SHA-1/SHA-2 crates on UEFI/bare-metal `-sse` targets so
+# LLVM never ICEs on SSE/SHA-NI intrinsics at -O0.
+sha1 = { version = "0.10", default-features = false, features = ["force-soft"] }
+sha2 = { version = "0.10", default-features = false, features = ["force-soft"] }
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic         = "abort"
+opt-level     = 3
+lto           = "thin"
+codegen-units = 1

@@ -1,0 +1,27 @@
+[package]
+name         = "glommio-metal-cluster-core"
+version.workspace      = true
+edition.workspace      = true
+rust-version.workspace = true
+license.workspace      = true
+authors.workspace      = true
+repository.workspace   = true
+description  = "Pure-Rust #![no_std] + alloc, #![forbid(unsafe_code)] bare-metal cluster engine combining swim-gossip, raft-fsm, tablet-topology, journal-core WAL/snapshots, and S3 checkpoint/hydration state machines."
+keywords     = ["no-std", "raft", "swim", "sharding", "bare-metal"]
+categories   = ["no-std", "network-programming", "concurrency"]
+
+[features]
+default = ["std"]
+std     = ["glommio-cluster-inspect/std", "serde_json/std"]
+
+[dependencies]
+glommio-cluster-inspect = { path = "../cluster-inspect", default-features = false }
+journal-core            = { git = "https://github.com/slipstreamhq/journal-core.git", rev = "1a9ab33" }
+raft-fsm                = { git = "https://github.com/slipstreamhq/raft-core.git", rev = "709e90b" }
+serde_json              = { version = "1", default-features = false, features = ["alloc"] }
+swim-gossip             = { git = "https://github.com/slipstreamhq/swim-core.git", rev = "a4f8e38" }
+tablet-topology         = { git = "https://github.com/slipstreamhq/tablet-topology.git", rev = "4cceb3c" }
+
+[dev-dependencies]
+futures-lite = "2"
+s3-core      = { git = "https://github.com/slipstreamhq/s3-core.git", rev = "12a4cae", default-features = false }

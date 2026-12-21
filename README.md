@@ -1,0 +1,71 @@
+# `glommio-metal-cluster`
+
+Multi-node pure-Rust bare-metal Glommio cluster combining SWIM gossip, Raft topology consensus, two-phase lease-fenced virtual-tablet rebalancing, local PCIe NVMe CRC32C WAL persistence, S3 tablet checkpointing and cold-node hydration, a configurable admin inspection endpoint, and a Flink-inspired live Web UI observer.
+
+Boots identically under local rootless QEMU/KVM (`unshare -r -n`, zero `sudo`) and AWS EC2 Nitro UEFI AMIs (`x86_64` and `aarch64`) with zero Linux kernel and zero `#[cfg]` divergence between local and cloud environments.
+
+## Workspace Layout
+
+| Crate | Target | Role |
+|---|---|---|
+| `crates/cluster-inspect` (`glommio-cluster-inspect`) | `#![no_std]` + `alloc`, `#![forbid(unsafe_code)]` | Runtime-agnostic JSON inspection schema, Prometheus exposition formatter, and collision-free `AdminConfig` (`DedicatedPort`, `SharedPort`, or `Disabled` with configurable path prefix). Re-usable by non-metal Linux `glommio-actors` and `actors-tokio` clusters. |
+| `crates/cluster-core` (`glommio-metal-cluster-core`) | `#![no_std]` + `alloc`, `#![forbid(unsafe_code)]` | Pure sans-IO cluster coordinator wiring `swim-gossip` (`swim-core`), `raft-fsm` (`raft-core`), `tablet-topology`, `journal-core`, and S3 checkpoint/hydration orchestration. Includes deterministic multi-node failover/rebalance simulation tests. |
+| `crates/observer` (`glommio-cluster-observer`) | Host `std` binary (`#![forbid(unsafe_code)]`) | Flink-inspired live SSE Web UI (`GET /`, `/api/state`, `/api/stream`) polling each node's configured admin endpoint, visualizing live partition ownership and migrations, inspecting S3 bucket objects and PUT/GET transfer feeds, and optionally polling AWS EC2 instance states. |
+| `crates/metal-node` (`glommio-metal-cluster-node`) | `x86_64-unknown-uefi`, `aarch64-unknown-uefi` (`#![no_std]`, `#![no_main]`) | Standalone UEFI bare-metal unikernel running `ClusterEngine` over `glommio-metal-hal`, `glommio-metal-runtime`, `glommio-metal-drivers`, and `glommio-metal-net` (DHCPv4, EC2 IMDSv2 credentials + `user-data`, WebPKI TLS 1.3 S3 client, PCIe NVMe WAL, `:7946` SWIM UDP, `:7947` Raft UDP, `:8080` App HTTP, and `:9644` Dedicated Admin HTTP). |
+
+## Configurable Admin Endpoint (Zero Path Collisions)
+
+To avoid colliding with user application routes on `:8080`, `AdminConfig` defaults to a dedicated listener port and namespaced prefix:
+
+- **Dedicated port (default):** `admin_mode=dedicated`, `admin_port=9644`, `admin_prefix=/_glommio` exposes `GET :9644/_glommio/cluster`, `GET :9644/_glommio/metrics`, and `GET :9644/_glommio/health` while `:8080/_glommio/*` returns `404`.
+- **Shared port:** `admin_mode=shared`, `admin_prefix=/_internal/cluster` serves inspection on the app port under any custom prefix.
+- **Disabled:** `admin_mode=disabled` turns off HTTP inspection completely.
+
+## Quick Start (Local Rootless QEMU/KVM Cluster + Live Web UI)
+
+Requires `qemu-system-x86_64`, OVMF UEFI firmware, Rust with the `x86_64-unknown-uefi` target (`rustup target add x86_64-unknown-uefi`), and Python 3. Zero `sudo` required.
+
+### 1. Automated End-to-End Failover and Scale-Out Smoke Test
+
+Boots 3 real UEFI bare-metal VMs with DHCPv4, local EC2 IMDSv2, local S3, and per-VM PCIe NVMe WAL disks, writes 16 KV keys across all virtual tablets, checkpoints snapshots to S3, kills `node-2` with `SIGKILL` to prove SWIM quarantine + Raft failover + zero-loss S3 hydration, then boots cold `node-4` as a learner to prove Raft `InstallSnapshot`, voter promotion, and two-phase S3 drain rebalancing:
+
+```bash
+./scripts/run-qemu-cluster.sh --smoke
+```
+
+### 2. Interactive Live Flink-Style Dashboard
+
+Launch 3 bare-metal UEFI VMs and open the live Web UI on `http://127.0.0.1:9090` (complete with **Write 16 KV Keys**, **Checkpoint All -> S3**, **Kill -9**, **Restart**, and **+ Spawn Node 4** controls):
+
+```bash
+./scripts/run-qemu-cluster.sh --interactive
+```
+
+## Deploying a 3-AZ Cluster on AWS EC2 Nitro
+
+All scripts are secret-free and rely on standard AWS CLI v2 credentials (`aws login`).
+
+```bash
+# 1. Build release UEFI binary (without qemu-exit) and publish UEFI+ENA+IMDSv2 AMI
+./scripts/aws-publish-ami.sh
+
+# 2. Launch 3 bare-metal UEFI instances across 3 AZs with private S3 bucket and least-privilege IAM role
+./scripts/aws-cluster-up.sh
+
+# 3. Clean teardown (add --all to also delete S3 bucket, IAM role/profile, AMI, and snapshot)
+./scripts/aws-cluster-down.sh --all
+```
+
+## Verification
+
+```bash
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
+(cd crates/metal-node && cargo clippy --target x86_64-unknown-uefi -- -D warnings)
+(cd crates/metal-node && cargo clippy --target aarch64-unknown-uefi -- -D warnings)
+```
+
+## License
+
+Dual-licensed under `Apache-2.0 OR MIT`.

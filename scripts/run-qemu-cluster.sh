@@ -1,0 +1,585 @@
+#!/usr/bin/env bash
+# Rootless multi-VM QEMU/KVM bare-metal cluster harness for glommio-metal-cluster.
+#
+# Runs 3 (scaling to 4) real UEFI bare-metal Glommio unikernel VMs connected over
+# a rootless Linux bridge (`unshare -r -n`, zero sudo) with:
+#   - Local DHCPv4 (`10.0.42.11..14/24`, gw `10.0.42.1`)
+#   - Local EC2 IMDSv2 (`169.254.169.254:80` serving per-node user-data, AZ, creds, Date)
+#   - Local S3 object store (`10.0.42.1:9000` for tablet snapshots & cold-node hydration)
+#   - Per-VM PCIe NVMe durable WAL disk (`nvme-node-<id>.img`)
+#   - Flink-style live observer Web UI (`glommio-cluster-observer`)
+#
+# Usage:
+#   ./scripts/run-qemu-cluster.sh --smoke          # automated 3->2->3 failover + S3 hydration test
+#   ./scripts/run-qemu-cluster.sh --interactive    # keep cluster + live UI open on http://127.0.0.1:9090
+#   ./scripts/run-qemu-cluster.sh --smoke --skip-build
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+MODE="smoke"
+SKIP_BUILD=0
+UI_PORT="${UI_PORT:-9090}"
+SMP_CORES="${SMP_CORES:-2}"
+ADMIN_MODE="${ADMIN_MODE:-dedicated}"
+ADMIN_PORT="${ADMIN_PORT:-9644}"
+ADMIN_PREFIX="${ADMIN_PREFIX:-/_glommio}"
+INNER_MODE=0
+WORK_DIR=""
+PROXY_SOCK=""
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --smoke) MODE="smoke"; shift ;;
+        --interactive) MODE="interactive"; shift ;;
+        --skip-build) SKIP_BUILD=1; shift ;;
+        --ui-port) UI_PORT="$2"; shift 2 ;;
+        --smp) SMP_CORES="$2"; shift 2 ;;
+        --admin-mode) ADMIN_MODE="$2"; shift 2 ;;
+        --admin-port) ADMIN_PORT="$2"; shift 2 ;;
+        --admin-prefix) ADMIN_PREFIX="$2"; shift 2 ;;
+        --_inner) INNER_MODE=1; WORK_DIR="$2"; PROXY_SOCK="$3"; shift 3 ;;
+        -h|--help)
+            sed -n '2,18p' "$0"
+            exit 0
+            ;;
+        *) echo "unknown option: $1" >&2; exit 2 ;;
+    esac
+done
+
+TARGET="x86_64-unknown-uefi"
+EFI_BIN="$ROOT_DIR/crates/metal-node/target/$TARGET/release/glommio-metal-cluster-node.efi"
+OBSERVER_BIN="$ROOT_DIR/target/release/glommio-cluster-observer"
+
+OVMF_BIOS=""
+for c in /usr/share/edk2/x64/OVMF.4m.fd /usr/share/edk2-ovmf/x64/OVMF.4m.fd /usr/share/OVMF/OVMF.fd; do
+    [[ -f "$c" ]] && { OVMF_BIOS="$c"; break; }
+done
+if [[ -z "$OVMF_BIOS" ]]; then
+    echo "error: OVMF UEFI firmware not found" >&2
+    exit 1
+fi
+
+# ---------------------------------------------------------------------------
+# Outer host phase: build artifacts, start host->netns UI socket proxy (if
+# interactive), and re-exec inside rootless `unshare -r -n`.
+# ---------------------------------------------------------------------------
+if [[ "$INNER_MODE" -eq 0 ]]; then
+    if [[ "$SKIP_BUILD" -eq 0 ]]; then
+        echo "==> Building glommio-cluster-observer (release)..."
+        (cd "$ROOT_DIR" && cargo build --release -p glommio-cluster-observer)
+        echo "==> Building glommio-metal-cluster-node (release, features=qemu-exit, target=$TARGET)..."
+        (cd "$ROOT_DIR/crates/metal-node" && cargo build --release --target "$TARGET" --features qemu-exit)
+    fi
+
+    if [[ ! -f "$EFI_BIN" ]]; then
+        echo "error: missing $EFI_BIN (run without --skip-build)" >&2
+        exit 1
+    fi
+    if [[ ! -f "$OBSERVER_BIN" ]]; then
+        echo "error: missing $OBSERVER_BIN (run without --skip-build)" >&2
+        exit 1
+    fi
+
+    WORK_DIR="$(mktemp -d /tmp/glommio-metal-cluster.XXXXXX)"
+    PROXY_SOCK="$WORK_DIR/observer.sock"
+    HOST_PROXY_PID=""
+    outer_cleanup() {
+        if [[ -n "$HOST_PROXY_PID" ]] && kill -0 "$HOST_PROXY_PID" 2>/dev/null; then
+            kill "$HOST_PROXY_PID" 2>/dev/null || true
+        fi
+        rm -rf "$WORK_DIR"
+    }
+    trap outer_cleanup EXIT
+
+    echo "==> Packaging base UEFI GPT+FAT32 disk image..."
+    python3 "$ROOT_DIR/scripts/make-uefi-gpt-img.py" "$EFI_BIN" "$WORK_DIR/boot-base.img" 64 BOOTX64.EFI
+
+    if [[ "$MODE" == "interactive" ]]; then
+        # Bridge host 127.0.0.1:$UI_PORT <-> Unix socket <-> netns observer 127.0.0.1:$UI_PORT
+        # so the host browser opens http://127.0.0.1:$UI_PORT with zero sudo!
+        python3 - "$UI_PORT" "$PROXY_SOCK" <<'PY' &
+import socket, sys, threading
+
+port = int(sys.argv[1])
+sock_path = sys.argv[2]
+
+def pipe(a, b):
+    try:
+        while True:
+            data = a.recv(16384)
+            if not data:
+                break
+            b.sendall(data)
+    except OSError:
+        pass
+    finally:
+        try:
+            b.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+
+def handle(client):
+    try:
+        upstream = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        upstream.connect(sock_path)
+    except OSError:
+        client.close()
+        return
+    t1 = threading.Thread(target=pipe, args=(client, upstream), daemon=True)
+    t2 = threading.Thread(target=pipe, args=(upstream, client), daemon=True)
+    t1.start()
+    t2.start()
+    t1.join()
+    t2.join()
+    client.close()
+    upstream.close()
+
+srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+srv.bind(("127.0.0.1", port))
+srv.listen(64)
+while True:
+    c, _ = srv.accept()
+    threading.Thread(target=handle, args=(c,), daemon=True).start()
+PY
+        HOST_PROXY_PID=$!
+    fi
+
+    exec unshare -r -n bash "$0" \
+        "--$MODE" \
+        --skip-build \
+        --ui-port "$UI_PORT" \
+        --smp "$SMP_CORES" \
+        --admin-mode "$ADMIN_MODE" \
+        --admin-port "$ADMIN_PORT" \
+        --admin-prefix "$ADMIN_PREFIX" \
+        --_inner "$WORK_DIR" "$PROXY_SOCK"
+fi
+
+# ---------------------------------------------------------------------------
+# Inner rootless network namespace phase (`unshare -r -n`)
+# ---------------------------------------------------------------------------
+mkdir -p "$WORK_DIR/pids" "$WORK_DIR/logs" "$WORK_DIR/disks" "$WORK_DIR/s3-data"
+
+echo "==> Configuring rootless L2 bridge br0 (10.0.42.1/24 + IMDSv2 169.254.169.254/32)..."
+ip link set lo up
+ip link add br0 address 52:54:00:42:00:fe type bridge stp_state 0
+ip addr add 10.0.42.1/24 dev br0
+ip addr add 169.254.169.254/32 dev br0
+ip link set br0 up
+
+for nid in 1 2 3 4 5 6; do
+    ip tuntap add dev "tap${nid}" mode tap
+    ip link set "tap${nid}" master br0 up
+    MAC=$(printf "52:54:00:42:00:%02x" "$nid")
+    ip neigh replace "10.0.42.$((10 + nid))" lladdr "$MAC" dev br0 nud permanent
+done
+
+ACCEL_ARGS="-cpu max"
+if [[ -r /dev/kvm && -w /dev/kvm ]]; then
+    ACCEL_ARGS="-enable-kvm -cpu host"
+fi
+
+# Create reusable per-VM spawn script used by both this harness and the UI chaos controller.
+SPAWN_HELPER="$WORK_DIR/spawn-vm.sh"
+cat > "$SPAWN_HELPER" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+NID="\$1"
+BOOT_IMG="$WORK_DIR/disks/boot-node-\${NID}.img"
+NVME_IMG="$WORK_DIR/disks/nvme-node-\${NID}.img"
+LOG_FILE="$WORK_DIR/logs/node-\${NID}.serial.log"
+PID_FILE="$WORK_DIR/pids/node-\${NID}.pid"
+MAC=\$(printf "52:54:00:42:00:%02x" "\$NID")
+
+if [[ ! -f "\$BOOT_IMG" ]]; then
+    cp --sparse=always "$WORK_DIR/boot-base.img" "\$BOOT_IMG"
+fi
+if [[ ! -f "\$NVME_IMG" ]]; then
+    truncate -s 8M "\$NVME_IMG"
+fi
+
+qemu-system-x86_64 \\
+    -machine q35 \\
+    $ACCEL_ARGS \\
+    -smp "$SMP_CORES" \\
+    -m 256M \\
+    -nodefaults \\
+    -nographic \\
+    -vga none \\
+    -serial "file:\$LOG_FILE" \\
+    -no-reboot \\
+    -device isa-debug-exit,iobase=0xf4,iosize=0x04 \\
+    -device i6300esb \\
+    -watchdog-action reset \\
+    -bios "$OVMF_BIOS" \\
+    -drive "id=boot,format=raw,if=none,file=\$BOOT_IMG" \\
+    -device virtio-blk-pci,drive=boot,bootindex=1 \\
+    -drive "id=nvme0,format=raw,if=none,file=\$NVME_IMG" \\
+    -device nvme,drive=nvme0,serial="GLOMMIO-WAL-\${NID}" \\
+    -object rng-random,id=rng0,filename=/dev/urandom \\
+    -device virtio-rng-pci,rng=rng0,disable-legacy=on \\
+    -netdev "tap,id=net0,ifname=tap\${NID},script=no,downscript=no,vnet_hdr=off" \\
+    -device "virtio-net-pci,netdev=net0,mac=\${MAC},disable-legacy=on" \\
+    </dev/null >/dev/null 2>&1 &
+echo \$! > "\$PID_FILE"
+EOF
+chmod +x "$SPAWN_HELPER"
+
+DAEMON_PID=""
+OBSERVER_PID=""
+UNIX_BRIDGE_PID=""
+
+inner_cleanup() {
+    for pf in "$WORK_DIR"/pids/node-*.pid; do
+        [[ -f "$pf" ]] || continue
+        pid="$(cat "$pf" 2>/dev/null || true)"
+        if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
+            kill -9 "$pid" 2>/dev/null || true
+        fi
+    done
+    for p in "$OBSERVER_PID" "$DAEMON_PID" "$UNIX_BRIDGE_PID"; do
+        if [[ -n "$p" ]] && kill -0 "$p" 2>/dev/null; then
+            kill "$p" 2>/dev/null || true
+        fi
+    done
+}
+trap inner_cleanup EXIT
+
+echo "==> Starting local DHCPv4 + EC2 IMDSv2 + S3 + Chaos Controller daemon..."
+python3 "$ROOT_DIR/scripts/local-s3-imds.py" \
+    --work-dir "$WORK_DIR" \
+    --bridge br0 \
+    --cluster-name metal-demo \
+    --num-tablets 16 \
+    --initial-voters 1,2,3 \
+    --admin-mode "$ADMIN_MODE" \
+    --admin-port "$ADMIN_PORT" \
+    --admin-prefix "$ADMIN_PREFIX" \
+    --quarantine-grace-ms 2000 \
+    --s3-checkpoint-interval-ms 3000 \
+    --s3-port 9000 \
+    --s3-bucket metal-cluster \
+    --s3-region eu-north-1 \
+    --control-port 19090 \
+    --spawn-helper "$SPAWN_HELPER" \
+    >"$WORK_DIR/logs/infra.log" 2>&1 &
+DAEMON_PID=$!
+sleep 0.4
+
+echo "==> Booting 3 bare-metal UEFI VMs (node-1=10.0.42.11, node-2=10.0.42.12, node-3=10.0.42.13)..."
+for nid in 1 2 3; do
+    "$SPAWN_HELPER" "$nid"
+done
+
+wait_for_node_ready() {
+    local nid="$1"
+    local log="$WORK_DIR/logs/node-${nid}.serial.log"
+    for _ in $(seq 1 200); do
+        if [[ -f "$log" ]] && grep -q "\[metal-cluster\] READY node=${nid} " "$log"; then
+            return 0
+        fi
+        sleep 0.1
+    done
+    echo "error: node-${nid} did not reach READY state" >&2
+    echo "--- infra.log ---" >&2
+    cat "$WORK_DIR/logs/infra.log" >&2 || true
+    echo "--- node-${nid}.serial.log ---" >&2
+    cat "$log" >&2 || true
+    return 1
+}
+
+for nid in 1 2 3; do
+    wait_for_node_ready "$nid"
+    echo "    node-${nid} READY ($(grep '\[metal-cluster\] READY' "$WORK_DIR/logs/node-${nid}.serial.log" | tail -n1))"
+done
+
+EFFECTIVE_ADMIN_PORT="$ADMIN_PORT"
+if [[ "$ADMIN_MODE" == "shared" ]]; then
+    EFFECTIVE_ADMIN_PORT=8080
+fi
+SEEDS="http://10.0.42.11:${EFFECTIVE_ADMIN_PORT},http://10.0.42.12:${EFFECTIVE_ADMIN_PORT},http://10.0.42.13:${EFFECTIVE_ADMIN_PORT}"
+
+echo "==> Starting Flink-style glommio-cluster-observer on http://127.0.0.1:${UI_PORT}..."
+"$OBSERVER_BIN" \
+    --listen "127.0.0.1:${UI_PORT}" \
+    --seeds "$SEEDS" \
+    --admin-prefix "$ADMIN_PREFIX" \
+    --poll-ms 300 \
+    --s3-endpoint "http://10.0.42.1:9000" \
+    --s3-bucket metal-cluster \
+    --s3-region eu-north-1 \
+    --s3-access-key LOCALMETALACCESS0001 \
+    --s3-secret-key local-metal-secret-key-000001 \
+    --control-url "http://127.0.0.1:19090" \
+    >"$WORK_DIR/logs/observer.log" 2>&1 &
+OBSERVER_PID=$!
+sleep 0.4
+
+if [[ "$MODE" == "interactive" ]]; then
+    python3 - "$UI_PORT" "$PROXY_SOCK" <<'PY' &
+import os, socket, sys, threading
+
+port = int(sys.argv[1])
+sock_path = sys.argv[2]
+if os.path.exists(sock_path):
+    os.unlink(sock_path)
+
+def pipe(a, b):
+    try:
+        while True:
+            data = a.recv(16384)
+            if not data:
+                break
+            b.sendall(data)
+    except OSError:
+        pass
+    finally:
+        try:
+            b.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+
+def handle(client):
+    try:
+        upstream = socket.create_connection(("127.0.0.1", port), timeout=5)
+    except OSError:
+        client.close()
+        return
+    t1 = threading.Thread(target=pipe, args=(client, upstream), daemon=True)
+    t2 = threading.Thread(target=pipe, args=(upstream, client), daemon=True)
+    t1.start()
+    t2.start()
+    t1.join()
+    t2.join()
+    client.close()
+    upstream.close()
+
+srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+srv.bind(sock_path)
+srv.listen(64)
+while True:
+    c, _ = srv.accept()
+    threading.Thread(target=handle, args=(c,), daemon=True).start()
+PY
+    UNIX_BRIDGE_PID=$!
+
+    echo ""
+    echo "=========================================================================="
+    echo "  Glommio Bare-Metal Cluster LIVE (3 UEFI VMs + Local S3 + IMDSv2)"
+    echo "  Flink-style Web UI : http://127.0.0.1:${UI_PORT}/"
+    echo "  Admin isolation    : mode=${ADMIN_MODE} port=:${EFFECTIVE_ADMIN_PORT} prefix=${ADMIN_PREFIX}"
+    echo "  Serial logs        : ${WORK_DIR}/logs/node-*.serial.log"
+    echo "  Press Ctrl-C to stop all VMs cleanly."
+    echo "=========================================================================="
+    wait "$OBSERVER_PID"
+    exit 0
+fi
+
+# ---------------------------------------------------------------------------
+# Automated --smoke verification:
+#   Phase 1: Verify 3-node Raft leader election, admin port isolation, & UI state
+#   Phase 2: Write 16 keys across all 16 tablets + checkpoint to S3
+#   Phase 3: SIGKILL node-2 -> verify SWIM quarantine, Raft failover, S3 hydration,
+#            and zero data loss on all 16 keys
+#   Phase 4: Boot cold node-4 (learner) -> verify SWIM join, Raft InstallSnapshot,
+#            voter promotion [1, 3, 4], two-phase S3 drain rebalance, & live KV reads
+# ---------------------------------------------------------------------------
+python3 - "$UI_PORT" "$ADMIN_MODE" "$ADMIN_PORT" "$ADMIN_PREFIX" "$WORK_DIR" <<'PY'
+import json, os, signal, subprocess, sys, time, urllib.error, urllib.request
+
+ui_port = int(sys.argv[1])
+admin_mode = sys.argv[2]
+admin_port = int(sys.argv[3])
+admin_prefix = sys.argv[4].rstrip("/")
+work_dir = sys.argv[5]
+obs_base = f"http://127.0.0.1:{ui_port}"
+
+def http_req(method: str, url: str, body: bytes | None = None, timeout: float = 4.0):
+    req = urllib.request.Request(url, data=body, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.status, resp.read()
+    except urllib.error.HTTPError as e:
+        return e.code, e.read()
+
+def wait_for(desc: str, timeout_s: float, pred):
+    deadline = time.time() + timeout_s
+    last = None
+    while time.time() < deadline:
+        try:
+            st = json.loads(http_req("GET", f"{obs_base}/api/state")[1])
+            last = st
+            res = pred(st)
+            if res:
+                return res
+        except Exception as exc:
+            last = str(exc)
+        time.sleep(0.35)
+    for nid in (1, 3, 4):
+        try:
+            _, b = http_req("GET", f"http://10.0.42.{10 + nid}:{admin_port}{admin_prefix}/cluster", timeout=2.0)
+            s = json.loads(b)
+            print(
+                f"=== node-{nid} cluster === raft={s.get('raft')} topo_ep={s.get('topology_epoch')} "
+                f"net=({s.get('net_rx_packets')}/{s.get('net_tx_packets')}/{s.get('net_tx_drops')}) "
+                f"members={[(m['node_id'], m['status'], m['phi']) for m in s.get('members', [])]}",
+                file=sys.stderr,
+            )
+            for ev in s.get("events", [])[-30:]:
+                print(f"  [{ev['uptime_ms']}ms] ({ev['kind']}) {ev['message']}", file=sys.stderr)
+        except Exception as exc:
+            print(f"=== node-{nid} cluster err: {exc} ===", file=sys.stderr)
+    for logname in ("infra.log", "node-3.serial.log", "node-4.serial.log", "observer.log"):
+        lp = os.path.join(work_dir, "logs", logname)
+        if os.path.isfile(lp):
+            print(f"=== {logname} ===", file=sys.stderr)
+            print(open(lp, errors="replace").read()[-2500:], file=sys.stderr)
+    raise AssertionError(f"timed out waiting for {desc}; last state={json.dumps(last)[:600]}")
+
+print("==> [Smoke 1/4] Waiting for 3-node Raft leader election & observer discovery...")
+st1 = wait_for(
+    "3 online nodes with Raft leader",
+    20.0,
+    lambda s: s
+    if s.get("leader_id") in (1, 2, 3)
+    and len([n for n in s.get("nodes", []) if n.get("online")]) == 3
+    and len(s.get("tablets", [])) == 16
+    else None,
+)
+print(
+    f"    Leader=node-{st1['leader_id']} term={st1['raft_term']} voters={st1['raft_voters']} "
+    f"epoch={st1['topology_epoch']} tablets={len(st1['tablets'])}"
+)
+
+# Verify dedicated admin port isolation (app port :8080 must NOT expose admin routes).
+if admin_mode == "dedicated":
+    code_app, _ = http_req("GET", f"http://10.0.42.11:8080{admin_prefix}/cluster")
+    code_adm, _ = http_req("GET", f"http://10.0.42.11:{admin_port}{admin_prefix}/cluster")
+    code_met, met_body = http_req("GET", f"http://10.0.42.11:{admin_port}{admin_prefix}/metrics")
+    assert code_app == 404, f"expected 404 on app port :8080{admin_prefix}/cluster, got {code_app}"
+    assert code_adm == 200, f"expected 200 on admin port :{admin_port}{admin_prefix}/cluster, got {code_adm}"
+    assert code_met == 200 and b"glommio_raft_term" in met_body, (code_met, met_body[:200])
+    print(f"    Admin isolation VERIFIED: :8080{admin_prefix}/cluster -> 404, :{admin_port}{admin_prefix}/cluster -> 200")
+
+# Verify observer UI HTML is served cleanly.
+ui_code, ui_body = http_req("GET", f"{obs_base}/")
+assert ui_code == 200 and b"Glommio Bare-Metal Cluster" in ui_body
+
+print("==> [Smoke 2/4] Writing 16 KV keys across all tablets + checkpointing to S3...")
+kv_expected = {}
+node_ips = {1: "10.0.42.11", 2: "10.0.42.12", 3: "10.0.42.13", 4: "10.0.42.14"}
+
+def kv_put(key: str, val: str, preferred_nodes=(1, 2, 3, 4)):
+    for attempt in range(8):
+        for nid in preferred_nodes:
+            ip = node_ips[nid]
+            try:
+                code, body = http_req("PUT", f"http://{ip}:8080/kv/{key}", val.encode())
+                if code == 200:
+                    return json.loads(body)
+                if code == 409:
+                    info = json.loads(body)
+                    owner = info.get("owner_node")
+                    if owner in node_ips:
+                        c2, b2 = http_req("PUT", f"http://{node_ips[owner]}:8080/kv/{key}", val.encode())
+                        if c2 == 200:
+                            return json.loads(b2)
+            except Exception:
+                continue
+        time.sleep(0.25)
+    raise AssertionError(f"failed to PUT /kv/{key}")
+
+def kv_get(key: str, active_nodes):
+    for attempt in range(16):
+        for nid in active_nodes:
+            ip = node_ips[nid]
+            try:
+                code, body = http_req("GET", f"http://{ip}:8080/kv/{key}")
+                if code == 200:
+                    return body.decode()
+                if code == 409:
+                    info = json.loads(body)
+                    owner = info.get("owner_node")
+                    if owner in active_nodes:
+                        c2, b2 = http_req("GET", f"http://{node_ips[owner]}:8080/kv/{key}")
+                        if c2 == 200:
+                            return b2.decode()
+            except Exception:
+                continue
+        time.sleep(0.3)
+    raise AssertionError(f"failed to GET /kv/{key} across {active_nodes}")
+
+for i in range(16):
+    k = f"smoke-key-{i:02d}"
+    v = f"baremetal-val-{i:02d}"
+    kv_put(k, v, (1, 2, 3))
+    kv_expected[k] = v
+
+# Trigger explicit S3 checkpoint via observer endpoint.
+cp_code, cp_body = http_req("POST", f"{obs_base}/api/checkpoint", b"")
+assert cp_code == 200, (cp_code, cp_body)
+
+st2 = wait_for(
+    "S3 snapshots uploaded and visible in observer",
+    15.0,
+    lambda s: s if len(s.get("s3_objects", [])) >= 6 else None,
+)
+print(f"    S3 bucket '{st2['s3_bucket']}' now holds {len(st2['s3_objects'])} CRC32C tablet snapshots")
+
+print("==> [Smoke 3/4] SIGKILL node-2 -> verifying SWIM quarantine, Raft failover, & S3 hydration...")
+kill_code, kill_body = http_req("POST", f"{obs_base}/api/control/kill/2", b"")
+assert kill_code == 200, (kill_code, kill_body)
+
+st3 = wait_for(
+    "all 16 tablets re-assigned to live nodes {1, 3} with zero Hydrating",
+    25.0,
+    lambda s: s
+    if s.get("leader_id") in (1, 3)
+    and len(s.get("tablets", [])) == 16
+    and all(t["owner_node"] in (1, 3) and t["state"] == "Active" for t in s["tablets"])
+    else None,
+)
+owners_after_kill = {}
+for t in st3["tablets"]:
+    owners_after_kill[t["owner_node"]] = owners_after_kill.get(t["owner_node"], 0) + 1
+print(
+    f"    Failover COMPLETE: leader=node-{st3['leader_id']} epoch={st3['topology_epoch']} "
+    f"tablet_distribution={owners_after_kill}"
+)
+
+for k, expected in kv_expected.items():
+    got = kv_get(k, (1, 3))
+    assert got == expected, f"data mismatch after failover for {k}: got {got!r}, expected {expected!r}"
+print("    Zero data loss VERIFIED on all 16 KV keys (hydrated from S3 onto surviving bare-metal VMs)")
+
+print("==> [Smoke 4/4] Booting cold node-4 (learner) -> verifying InstallSnapshot, promotion, & S3 drain rebalance...")
+sp_code, sp_body = http_req("POST", f"{obs_base}/api/control/spawn/4", b"")
+assert sp_code == 200, (sp_code, sp_body)
+
+st4 = wait_for(
+    "node-4 promoted to Raft voter [1, 3, 4] and hosting balanced Active tablets",
+    35.0,
+    lambda s: s
+    if 4 in s.get("raft_voters", [])
+    and 2 not in s.get("raft_voters", [])
+    and len(s.get("tablets", [])) == 16
+    and all(t["owner_node"] in (1, 3, 4) and t["state"] == "Active" for t in s["tablets"])
+    and sum(1 for t in s["tablets"] if t["owner_node"] == 4) >= 4
+    else None,
+)
+owners_after_join = {}
+for t in st4["tablets"]:
+    owners_after_join[t["owner_node"]] = owners_after_join.get(t["owner_node"], 0) + 1
+print(
+    f"    Scale-out COMPLETE: leader=node-{st4['leader_id']} voters={st4['raft_voters']} "
+    f"epoch={st4['topology_epoch']} tablet_distribution={owners_after_join}"
+)
+
+for k, expected in kv_expected.items():
+    got = kv_get(k, (1, 3, 4))
+    assert got == expected, f"data mismatch after node-4 rebalance for {k}: got {got!r}, expected {expected!r}"
+print("    All 16 KV keys VERIFIED across {node-1, node-3, node-4} after two-phase S3 drain rebalance!")
+print(f"    Observer captured {len(st4['s3_history'])} S3 ops and {len(st4['timeline'])} cluster timeline events")
+print("==> GLOMMIO_METAL_CLUSTER_QEMU_SMOKE_PASS")
+PY
