@@ -86,6 +86,7 @@ if [[ "$INNER_MODE" -eq 0 ]]; then
     outer_cleanup() {
         if [[ -n "$HOST_PROXY_PID" ]] && kill -0 "$HOST_PROXY_PID" 2>/dev/null; then
             kill "$HOST_PROXY_PID" 2>/dev/null || true
+            wait "$HOST_PROXY_PID" 2>/dev/null || true
         fi
         rm -rf "$WORK_DIR"
     }
@@ -145,7 +146,8 @@ PY
         HOST_PROXY_PID=$!
     fi
 
-    exec unshare -r -n bash "$0" \
+    RC=0
+    unshare -r -n bash "$0" \
         "--$MODE" \
         --skip-build \
         --ui-port "$UI_PORT" \
@@ -153,7 +155,8 @@ PY
         --admin-mode "$ADMIN_MODE" \
         --admin-port "$ADMIN_PORT" \
         --admin-prefix "$ADMIN_PREFIX" \
-        --_inner "$WORK_DIR" "$PROXY_SOCK"
+        --_inner "$WORK_DIR" "$PROXY_SOCK" || RC=$?
+    exit "$RC"
 fi
 
 # ---------------------------------------------------------------------------
