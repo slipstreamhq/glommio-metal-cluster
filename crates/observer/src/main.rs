@@ -342,8 +342,20 @@ fn run_poller(args: ObserverArgs, shared: Arc<RwLock<ObserverState>>) {
             }
         }
 
+        let private_to_public: BTreeMap<String, String> = tracker
+            .aws_instances
+            .iter()
+            .filter(|i| !i.private_ip.is_empty() && !i.public_ip.is_empty())
+            .map(|i| (i.private_ip.clone(), i.public_ip.clone()))
+            .collect();
+        let observer_uses_public_ips = args.seeds.iter().any(|s| {
+            extract_url_host(s)
+                .is_some_and(|h| private_to_public.values().any(|pub_ip| pub_ip == h))
+        });
+
         let urls: Vec<String> = tracker.known_urls.iter().cloned().collect();
-        let mut newly_discovered: Vec<String> = Vec::new();
+        let mut newly_discovered: Vec<(u32, String)> = Vec::new();
+        let mut online_node_ids: BTreeSet<u32> = BTreeSet::new();
         let mut discovered_s3_endpoint: Option<String> = None;
         let mut discovered_s3_bucket: Option<String> = None;
 
@@ -354,9 +366,11 @@ fn run_poller(args: ObserverArgs, shared: Arc<RwLock<ObserverState>>) {
                 Ok((200, _, body)) => {
                     let lat_ms = t0.elapsed().as_millis() as u64;
                     if let Ok(snap) = serde_json::from_slice::<ClusterInspectSnapshot>(&body) {
+                        online_node_ids.insert(snap.node_id);
                         for m in &snap.members {
                             if let Some(ref m_url) = m.admin_base_url {
-                                newly_discovered.push(m_url.trim_end_matches('/').to_owned());
+                                newly_discovered
+                                    .push((m.node_id, m_url.trim_end_matches('/').to_owned()));
                             }
                         }
                         if !snap.s3_endpoint.is_empty() && discovered_s3_endpoint.is_none() {
@@ -414,8 +428,19 @@ fn run_poller(args: ObserverArgs, shared: Arc<RwLock<ObserverState>>) {
             }
         }
 
-        for u in newly_discovered {
-            tracker.known_urls.insert(u);
+        for (mid, raw_url) in newly_discovered {
+            if online_node_ids.contains(&mid) {
+                continue;
+            }
+            let target_url = if observer_uses_public_ips
+                && let Some(host) = extract_url_host(&raw_url)
+                && let Some(pub_ip) = private_to_public.get(host)
+            {
+                rewrite_url_host(&raw_url, pub_ip)
+            } else {
+                raw_url
+            };
+            tracker.known_urls.insert(target_url);
         }
 
         // Poll S3 bucket object listing every 1.2s when configured or auto-discovered.
@@ -880,7 +905,8 @@ fn execute_write_batch(shared: &Arc<RwLock<ObserverState>>) -> String {
             .filter(|n| n.online)
             .filter_map(|n| {
                 let s = n.snapshot.as_ref()?;
-                Some((n.node_id, format!("http://{}:{}", s.ipv4, s.app_port)))
+                let host = extract_url_host(&n.admin_url).unwrap_or(&s.ipv4);
+                Some((n.node_id, format!("http://{host}:{}", s.app_port)))
             })
             .collect()
     };
@@ -926,7 +952,8 @@ fn execute_cluster_checkpoint(shared: &Arc<RwLock<ObserverState>>) -> String {
             .filter(|n| n.online)
             .filter_map(|n| {
                 let s = n.snapshot.as_ref()?;
-                Some(format!("http://{}:{}/checkpoint", s.ipv4, s.app_port))
+                let host = extract_url_host(&n.admin_url).unwrap_or(&s.ipv4);
+                Some(format!("http://{host}:{}/checkpoint", s.app_port))
             })
             .collect()
     };
@@ -951,6 +978,36 @@ fn send_http(stream: &mut TcpStream, status: &str, content_type: &str, body: &[u
     let _ = stream.write_all(hdr.as_bytes());
     let _ = stream.write_all(body);
     let _ = stream.flush();
+}
+
+fn extract_url_host(url: &str) -> Option<&str> {
+    let rest = url
+        .strip_prefix("http://")
+        .or_else(|| url.strip_prefix("https://"))?;
+    let authority = rest.split('/').next()?;
+    let host = authority
+        .rsplit_once(':')
+        .map_or(authority, |(h, _)| h);
+    (!host.is_empty()).then_some(host)
+}
+
+fn rewrite_url_host(url: &str, new_host: &str) -> String {
+    let (scheme, rest) = if let Some(r) = url.strip_prefix("https://") {
+        ("https://", r)
+    } else if let Some(r) = url.strip_prefix("http://") {
+        ("http://", r)
+    } else {
+        return url.to_owned();
+    };
+    let (authority, tail) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+    if let Some((_, port)) = authority.rsplit_once(':') {
+        format!("{scheme}{new_host}:{port}{tail}")
+    } else {
+        format!("{scheme}{new_host}{tail}")
+    }
 }
 
 /// Parsed HTTP/1.1 response tuple `(status, lowercase_headers, body_bytes)`.
@@ -1095,5 +1152,25 @@ mod tests {
             Some("application/json")
         );
         assert_eq!(body, br#"{"ok":true}"#);
+    }
+
+    #[test]
+    fn rewrites_private_admin_urls_to_public_eip_hosts() {
+        assert_eq!(
+            extract_url_host("http://172.31.28.245:9644"),
+            Some("172.31.28.245")
+        );
+        assert_eq!(
+            extract_url_host("http://13.48.10.20:9644/_glommio/cluster"),
+            Some("13.48.10.20")
+        );
+        assert_eq!(
+            rewrite_url_host("http://172.31.28.245:9644", "13.48.10.20"),
+            "http://13.48.10.20:9644"
+        );
+        assert_eq!(
+            rewrite_url_host("http://172.31.28.245:9644/_glommio", "13.48.10.20"),
+            "http://13.48.10.20:9644/_glommio"
+        );
     }
 }

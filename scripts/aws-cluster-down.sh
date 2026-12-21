@@ -36,14 +36,37 @@ else
     echo "    No active instances found."
 fi
 
-ENIS="$(aws ec2 describe-network-interfaces \
+mapfile -t EIP_LINES < <(aws ec2 describe-addresses \
     --region "$REGION" \
-    --filters "Name=tag:Project,Values=$PROJECT_TAG" "Name=status,Values=available" \
-    --query "NetworkInterfaces[].NetworkInterfaceId" --output text)"
-for eni in $ENIS; do
-    [[ "$eni" == "None" ]] && continue
-    echo "==> Deleting unattached ENI: $eni"
-    aws ec2 delete-network-interface --region "$REGION" --network-interface-id "$eni" || true
+    --filters "Name=tag:Project,Values=$PROJECT_TAG" \
+    --query "Addresses[].[AllocationId,AssociationId]" --output text 2>/dev/null || true)
+for line in "${EIP_LINES[@]}"; do
+    read -r alloc assoc <<< "$line"
+    [[ -z "$alloc" || "$alloc" == "None" ]] && continue
+    if [[ -n "${assoc:-}" && "$assoc" != "None" ]]; then
+        echo "==> Disassociating Elastic IP: $alloc ($assoc)"
+        aws ec2 disassociate-address --region "$REGION" --association-id "$assoc" >/dev/null 2>&1 || true
+    fi
+    echo "==> Releasing Elastic IP: $alloc"
+    aws ec2 release-address --region "$REGION" --allocation-id "$alloc" >/dev/null 2>&1 || true
+done
+
+for _attempt in 1 2 3 4 5; do
+    ENIS="$(aws ec2 describe-network-interfaces \
+        --region "$REGION" \
+        --filters "Name=tag:Project,Values=$PROJECT_TAG" \
+        --query "NetworkInterfaces[].NetworkInterfaceId" --output text)"
+    [[ -z "$ENIS" || "$ENIS" == "None" ]] && break
+    REMAINING=0
+    for eni in $ENIS; do
+        [[ "$eni" == "None" ]] && continue
+        echo "==> Deleting ENI: $eni"
+        if ! aws ec2 delete-network-interface --region "$REGION" --network-interface-id "$eni" >/dev/null 2>&1; then
+            REMAINING=1
+        fi
+    done
+    [[ "$REMAINING" -eq 0 ]] && break
+    sleep 2
 done
 
 SGS="$(aws ec2 describe-security-groups \
@@ -57,6 +80,16 @@ for sg in $SGS; do
 done
 
 if [[ "$DELETE_ALL" -eq 1 ]]; then
+    VPCES="$(aws ec2 describe-vpc-endpoints \
+        --region "$REGION" \
+        --filters "Name=tag:Project,Values=$PROJECT_TAG" \
+        --query "VpcEndpoints[].VpcEndpointId" --output text 2>/dev/null || true)"
+    if [[ -n "$VPCES" && "$VPCES" != "None" ]]; then
+        echo "==> Deleting S3 VPC Gateway Endpoint(s): $VPCES"
+        # shellcheck disable=SC2086
+        aws ec2 delete-vpc-endpoints --region "$REGION" --vpc-endpoint-ids $VPCES >/dev/null 2>&1 || true
+    fi
+
     if aws s3api head-bucket --bucket "$BUCKET_NAME" --region "$REGION" >/dev/null 2>&1; then
         echo "==> Emptying and deleting S3 bucket: s3://${BUCKET_NAME}"
         aws s3 rm "s3://${BUCKET_NAME}" --recursive --region "$REGION" >/dev/null || true

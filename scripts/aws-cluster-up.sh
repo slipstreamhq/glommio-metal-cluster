@@ -9,6 +9,7 @@
 #   AWS_REGION     - target region (default: aws CLI region or eu-north-1)
 #   INSTANCE_TYPE  - EC2 type (default: t3.small; try c7g.medium for Graviton or i4i.large for NVMe)
 #   USE_SPOT       - 1 for Spot (default), 0 for On-Demand
+#   PUBLIC_ACCESS  - 1 to attach Elastic IPs locked to ALLOW_CIDR (default), 0 for private-only
 #   ALLOW_CIDR     - operator IP CIDR for :8080 and :9644 (default: auto-detected <your-ip>/32)
 #   CLUSTER_NAME   - cluster name tag & S3 prefix (default: metal-aws-demo)
 #   ADMIN_PREFIX   - configurable admin route prefix (default: /_glommio)
@@ -20,6 +21,7 @@ CLUSTER_NAME="${CLUSTER_NAME:-metal-aws-demo}"
 REGION="${AWS_REGION:-$(aws configure get region 2>/dev/null || echo eu-north-1)}"
 INSTANCE_TYPE="${INSTANCE_TYPE:-t3.small}"
 USE_SPOT="${USE_SPOT:-1}"
+PUBLIC_ACCESS="${PUBLIC_ACCESS:-1}"
 ADMIN_PORT="${ADMIN_PORT:-9644}"
 ADMIN_PREFIX="${ADMIN_PREFIX:-/_glommio}"
 SG_NAME="${PROJECT_TAG}-sg"
@@ -156,9 +158,53 @@ for port in 8080 "$ADMIN_PORT"; do
         --protocol tcp --port "$port" --cidr "$ALLOW_CIDR" >/dev/null 2>&1 || true
 done
 
+# 3b. Ensure a free ($0) S3 VPC Gateway Endpoint so S3 traffic stays private on the AWS backbone.
+S3_SVC="com.amazonaws.${REGION}.s3"
+EXISTING_VPCE="$(aws ec2 describe-vpc-endpoints \
+    --region "$REGION" \
+    --filters "Name=vpc-id,Values=$VPC_ID" "Name=service-name,Values=$S3_SVC" "Name=vpc-endpoint-state,Values=available,pending" \
+    --query "VpcEndpoints[0].VpcEndpointId" --output text 2>/dev/null || true)"
+if [[ -z "$EXISTING_VPCE" || "$EXISTING_VPCE" == "None" ]]; then
+    RT_IDS="$(aws ec2 describe-route-tables \
+        --region "$REGION" \
+        --filters "Name=vpc-id,Values=$VPC_ID" \
+        --query "RouteTables[].RouteTableId" --output text)"
+    if [[ -n "$RT_IDS" && "$RT_IDS" != "None" ]]; then
+        echo "==> Creating free S3 VPC Gateway Endpoint ($S3_SVC) on VPC $VPC_ID"
+        # shellcheck disable=SC2086
+        aws ec2 create-vpc-endpoint \
+            --region "$REGION" \
+            --vpc-id "$VPC_ID" \
+            --vpc-endpoint-type Gateway \
+            --service-name "$S3_SVC" \
+            --route-table-ids $RT_IDS \
+            --tag-specifications "ResourceType=vpc-endpoint,Tags=[{Key=Project,Value=$PROJECT_TAG},{Key=Cluster,Value=$CLUSTER_NAME}]" \
+            >/dev/null || true
+    fi
+fi
+
+# Clean up any stale unattached ENIs or unassociated EIPs from a prior interrupted launch.
+STALE_ENIS="$(aws ec2 describe-network-interfaces \
+    --region "$REGION" \
+    --filters "Name=tag:Project,Values=$PROJECT_TAG" "Name=tag:Cluster,Values=$CLUSTER_NAME" "Name=status,Values=available" \
+    --query "NetworkInterfaces[].NetworkInterfaceId" --output text 2>/dev/null || true)"
+for eni in $STALE_ENIS; do
+    [[ "$eni" == "None" ]] && continue
+    aws ec2 delete-network-interface --region "$REGION" --network-interface-id "$eni" >/dev/null 2>&1 || true
+done
+STALE_EIPS="$(aws ec2 describe-addresses \
+    --region "$REGION" \
+    --filters "Name=tag:Project,Values=$PROJECT_TAG" "Name=tag:Cluster,Values=$CLUSTER_NAME" \
+    --query "Addresses[?AssociationId==null].AllocationId" --output text 2>/dev/null || true)"
+for alloc in $STALE_EIPS; do
+    [[ "$alloc" == "None" ]] && continue
+    aws ec2 release-address --region "$REGION" --allocation-id "$alloc" >/dev/null 2>&1 || true
+done
+
 # 4. Pre-allocate 3 ENIs across 3 AZs so every node receives deterministic seed private IPs in user-data.
 ENI_IDS=()
 PRIV_IPS=()
+PUB_IPS=()
 AZS=()
 echo "==> Allocating 3 cross-AZ ENIs for deterministic SWIM/Raft seed discovery"
 for idx in 0 1 2; do
@@ -173,10 +219,28 @@ for idx in 0 1 2; do
         --query "NetworkInterface.[NetworkInterfaceId,PrivateIpAddress]" \
         --output text)"
     read -r ENI_ID PRIV_IP <<< "$ENI_JSON"
+    PUB_IP=""
+    if [[ "$PUBLIC_ACCESS" == "1" ]]; then
+        EIP_JSON="$(aws ec2 allocate-address \
+            --region "$REGION" \
+            --domain vpc \
+            --tag-specifications "ResourceType=elastic-ip,Tags=[{Key=Project,Value=$PROJECT_TAG},{Key=Cluster,Value=$CLUSTER_NAME},{Key=NodeId,Value=$NID}]" \
+            --query "[AllocationId,PublicIp]" --output text)"
+        read -r ALLOC_ID PUB_IP <<< "$EIP_JSON"
+        aws ec2 associate-address \
+            --region "$REGION" \
+            --allocation-id "$ALLOC_ID" \
+            --network-interface-id "$ENI_ID" >/dev/null
+    fi
     ENI_IDS+=("$ENI_ID")
     PRIV_IPS+=("$PRIV_IP")
+    PUB_IPS+=("$PUB_IP")
     AZS+=("$AZ")
-    echo "    node-${NID}: az=${AZ} eni=${ENI_ID} private_ip=${PRIV_IP}"
+    if [[ -n "$PUB_IP" ]]; then
+        echo "    node-${NID}: az=${AZ} eni=${ENI_ID} private_ip=${PRIV_IP} public_ip=${PUB_IP}"
+    else
+        echo "    node-${NID}: az=${AZ} eni=${ENI_ID} private_ip=${PRIV_IP}"
+    fi
 done
 
 SEEDS_STR="1@${PRIV_IPS[0]}:7946,2@${PRIV_IPS[1]}:7946,3@${PRIV_IPS[2]}:7946"
@@ -219,7 +283,7 @@ UD
         --image-id "$AMI_ID" \
         --instance-type "$INSTANCE_TYPE" \
         --iam-instance-profile "Name=$PROFILE_NAME" \
-        --network-interfaces "DeviceIndex=0,NetworkInterfaceId=$ENI_ID,DeleteOnTermination=true" \
+        --network-interfaces "DeviceIndex=0,NetworkInterfaceId=$ENI_ID" \
         --block-device-mappings "DeviceName=/dev/xvdb,Ebs={VolumeSize=8,VolumeType=gp3,DeleteOnTermination=true}" \
         --metadata-options "HttpTokens=required,HttpEndpoint=enabled" \
         --user-data "$USER_DATA" \
@@ -234,18 +298,26 @@ done
 echo "==> Waiting for all 3 instances to reach running state..."
 aws ec2 wait instance-running --region "$REGION" --instance-ids "${INSTANCE_IDS[@]}"
 
-# Associate ephemeral public IPs or read Private IPs (Note: pre-created ENIs do not auto-assign
-# public IPs unless an EIP is attached; print both Private IPs for VPC/SSM observer access).
 echo ""
 echo "==> 3-AZ Bare-Metal Glommio Cluster is RUNNING in $REGION!"
 for idx in 0 1 2; do
     NID=$((idx + 1))
-    echo "    node-${NID}: id=${INSTANCE_IDS[$idx]} az=${AZS[$idx]} private_ip=${PRIV_IPS[$idx]}"
+    if [[ -n "${PUB_IPS[$idx]}" ]]; then
+        echo "    node-${NID}: id=${INSTANCE_IDS[$idx]} az=${AZS[$idx]} private_ip=${PRIV_IPS[$idx]} public_ip=${PUB_IPS[$idx]}"
+    else
+        echo "    node-${NID}: id=${INSTANCE_IDS[$idx]} az=${AZS[$idx]} private_ip=${PRIV_IPS[$idx]}"
+    fi
 done
 echo ""
-echo "    Launch the Flink-style observer UI from inside the VPC / VPN / bastion:"
+if [[ "$PUBLIC_ACCESS" == "1" ]]; then
+    OBSERVER_SEEDS="http://${PUB_IPS[0]}:${ADMIN_PORT},http://${PUB_IPS[1]}:${ADMIN_PORT},http://${PUB_IPS[2]}:${ADMIN_PORT}"
+    echo "    Launch the Flink-style observer Web UI directly from this workstation (SG restricted to ${ALLOW_CIDR}):"
+else
+    OBSERVER_SEEDS="http://${PRIV_IPS[0]}:${ADMIN_PORT},http://${PRIV_IPS[1]}:${ADMIN_PORT},http://${PRIV_IPS[2]}:${ADMIN_PORT}"
+    echo "    Launch the Flink-style observer Web UI from inside the VPC / VPN / bastion:"
+fi
 echo "      cargo run --release -p glommio-cluster-observer -- \\"
-echo "        --seeds http://${PRIV_IPS[0]}:${ADMIN_PORT},http://${PRIV_IPS[1]}:${ADMIN_PORT},http://${PRIV_IPS[2]}:${ADMIN_PORT} \\"
+echo "        --seeds ${OBSERVER_SEEDS} \\"
 echo "        --admin-prefix ${ADMIN_PREFIX} \\"
 echo "        --s3-endpoint https://s3.${REGION}.amazonaws.com \\"
 echo "        --s3-bucket ${BUCKET_NAME} \\"
@@ -253,5 +325,8 @@ echo "        --s3-region ${REGION} \\"
 echo "        --aws-region ${REGION} \\"
 echo "        --aws-cluster-tag ${CLUSTER_NAME}"
 echo ""
+if [[ "$PUBLIC_ACCESS" == "1" ]]; then
+    echo "    Health check: curl -fsS http://${PUB_IPS[0]}:8080/health"
+fi
 echo "    Console log : aws ec2 get-console-output --region $REGION --instance-id ${INSTANCE_IDS[0]} --latest --output text"
 echo "    Teardown    : ./scripts/aws-cluster-down.sh --all"

@@ -818,6 +818,9 @@ pub unsafe extern "efiapi" fn efi_main(
         .with_watchdog_heartbeat_secs(WATCHDOG_HEARTBEAT_SECS);
     let mut devices = kernel.with_frame_provider(|pages| {
         // SAFETY: All PCIe BARs mapped UC MMIO by `harden_and_boot_smp`.
+        // Pin NIC to a single Core-0 queue (`SingleQueueShared`) because the
+        // cluster engine drives SWIM, Raft, S3, and HTTP on Core 0; multi-queue
+        // hardware RSS on 2+ vCPU AWS ENA would hash flows onto unpolled queues.
         unsafe {
             MetalDevices::probe_with_policy(
                 &pci,
@@ -825,7 +828,7 @@ pub unsafe extern "efiapi" fn efi_main(
                 kernel.direct_map(),
                 pages,
                 probe_cfg,
-                IoTopologyPolicy::Auto,
+                IoTopologyPolicy::SingleQueueShared,
                 kernel.apic_ids(),
                 device_irq_vector,
             )
@@ -848,14 +851,15 @@ pub unsafe extern "efiapi" fn efi_main(
     let mac = nic.mac_address();
     let _ = writeln!(
         serial,
-        "[metal-cluster] NIC={nic_driver} mac={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} msix={}",
+        "[metal-cluster] NIC={nic_driver} mac={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} msix={} rss={}",
         mac[0],
         mac[1],
         mac[2],
         mac[3],
         mac[4],
         mac[5],
-        nic.msix_enabled()
+        nic.msix_enabled(),
+        devices.ena_rss_configured
     );
 
     // Hardware crypto probe + CSPRNG seeding.
