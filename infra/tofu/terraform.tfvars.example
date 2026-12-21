@@ -1,11 +1,11 @@
-# Copy to terraform.tfvars (gitignored) and replace allow_cidrs with your public IP/32:
-#   curl -fsS https://checkip.amazonaws.com
+# Copy to terraform.tfvars (gitignored) to customize defaults.
 
 aws_region   = "eu-north-1"
 cluster_name = "metal-aws-demo"
 
-# Required: restrict ALB access to your workstation IP, corporate VPN, or CloudFront prefix.
-allow_cidrs = ["YOUR_PUBLIC_IP/32"]
+# Leave empty (default) to auto-detect your workstation IP via https://checkip.amazonaws.com
+# and restrict ALB ingress strictly to <your-ip>/32. Set explicitly for teams, CI/CD, or prod.
+allow_cidrs = []
 
 # Bare-metal UEFI cluster nodes (3 private-subnet AZs, zero public IPs).
 node_count         = 3

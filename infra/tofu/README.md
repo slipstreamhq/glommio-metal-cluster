@@ -55,8 +55,10 @@ cargo build --release --target x86_64-unknown-linux-musl -p glommio-cluster-obse
 
 ```bash
 cd infra/tofu
-cp terraform.tfvars.example terraform.tfvars
-# Edit terraform.tfvars and set allow_cidrs = ["<your-ip>/32"]
+cp terraform.tfvars.example terraform.tfvars   # allow_cidrs = [] auto-detects your IP/32
+
+# Export short-lived credentials from `aws login` for hashicorp/aws v5
+eval "$(aws configure export-credentials --format env)"
 
 tofu init
 tofu plan

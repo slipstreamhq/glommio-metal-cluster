@@ -1,5 +1,5 @@
 locals {
-  observer_arch = can(regex("^(t4g|c6g|c6gd|c6gn|c7g|c7gd|c7gn|c8g|m6g|m7g|r6g|r7g)\\.", var.observer_instance_type)) ? "arm64" : "x86_64"
+  observer_arch         = can(regex("^(t4g|c6g|c6gd|c6gn|c7g|c7gd|c7gn|c8g|m6g|m7g|r6g|r7g)\\.", var.observer_instance_type)) ? "arm64" : "x86_64"
   observer_is_burstable = can(regex("^(t3|t3a|t4g)\\.", var.observer_instance_type))
   observer_seeds = join(",", [
     for ni in aws_network_interface.cluster_node :

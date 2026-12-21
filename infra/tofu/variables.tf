@@ -23,13 +23,9 @@ variable "vpc_cidr" {
 }
 
 variable "allow_cidrs" {
-  description = "Ingress CIDRs permitted to reach the Application Load Balancer (for example [\"<your-ip>/32\"] or a corporate VPN/CloudFront prefix)."
+  description = "Ingress CIDRs permitted to reach the Application Load Balancer. When empty (default), OpenTofu auto-detects the caller's current public IP via https://checkip.amazonaws.com and restricts access to <ip>/32. Set explicitly for CI/CD, teams, or production."
   type        = list(string)
-
-  validation {
-    condition     = length(var.allow_cidrs) > 0
-    error_message = "Set allow_cidrs explicitly (for example [\"1.2.3.4/32\"]) so the ALB is never opened unintentionally."
-  }
+  default     = []
 }
 
 variable "node_count" {

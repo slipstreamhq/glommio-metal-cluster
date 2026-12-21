@@ -2,9 +2,24 @@ data "aws_availability_zones" "available" {
   state = "available"
 }
 
+data "http" "caller_ip" {
+  count = length(var.allow_cidrs) == 0 ? 1 : 0
+  url   = "https://checkip.amazonaws.com"
+
+  lifecycle {
+    postcondition {
+      condition     = self.status_code == 200 && can(cidrhost("${trimspace(self.response_body)}/32", 0))
+      error_message = "Failed to auto-detect a valid public IPv4 from https://checkip.amazonaws.com; set allow_cidrs explicitly."
+    }
+  }
+}
+
 locals {
   azs         = slice(data.aws_availability_zones.available.names, 0, 3)
   name_prefix = "${var.project_tag}-${var.cluster_name}"
+  effective_allow_cidrs = length(var.allow_cidrs) > 0 ? var.allow_cidrs : [
+    "${trimspace(data.http.caller_ip[0].response_body)}/32"
+  ]
 }
 
 resource "aws_vpc" "this" {
@@ -117,7 +132,7 @@ resource "aws_security_group" "alb" {
 }
 
 resource "aws_vpc_security_group_ingress_rule" "alb_http" {
-  for_each          = toset(var.allow_cidrs)
+  for_each          = toset(local.effective_allow_cidrs)
   security_group_id = aws_security_group.alb.id
   description       = "HTTP ingress from allowed operator/edge CIDR"
   ip_protocol       = "tcp"
@@ -127,7 +142,7 @@ resource "aws_vpc_security_group_ingress_rule" "alb_http" {
 }
 
 resource "aws_vpc_security_group_ingress_rule" "alb_https" {
-  for_each          = var.acm_certificate_arn != "" ? toset(var.allow_cidrs) : toset([])
+  for_each          = var.acm_certificate_arn != "" ? toset(local.effective_allow_cidrs) : toset([])
   security_group_id = aws_security_group.alb.id
   description       = "HTTPS ingress from allowed operator/edge CIDR"
   ip_protocol       = "tcp"

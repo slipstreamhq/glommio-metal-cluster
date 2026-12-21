@@ -7,6 +7,11 @@ output "alb_dns_name" {
   value       = aws_lb.this.dns_name
 }
 
+output "alb_allowed_cidrs" {
+  description = "Effective inbound firewall CIDRs permitted to reach the ALB."
+  value       = local.effective_allow_cidrs
+}
+
 output "app_url" {
   description = "Cluster application URL behind the ALB (/, /kv/<key>, /checkpoint)."
   value       = "${local.alb_scheme}://${aws_lb.this.dns_name}/"
