@@ -901,6 +901,28 @@ impl ClusterEngine {
         body: &[u8],
         now_ns: u64,
     ) -> AppHttpResponse {
+        if method == "GET" && path == "/" {
+            let role = role_str(self.raft.role());
+            let table = self.raft.state_machine().topology().table();
+            let epoch = table.topology_epoch().as_u64();
+            let tablets = table.num_tablets();
+            return AppHttpResponse {
+                status: "200 OK",
+                content_type: "application/json",
+                body: format!(
+                    "{{\"service\":\"glommio-metal-cluster\",\"cluster\":\"{}\",\"node_id\":{},\"az\":\"{}\",\"raft_role\":\"{}\",\"topology_epoch\":{},\"num_tablets\":{},\"endpoints\":{{\"kv\":\"GET/PUT /kv/<key>\",\"checkpoint\":\"POST /checkpoint\"}}}}\n",
+                    self.config.cluster_name,
+                    self.node_id,
+                    self.config.az,
+                    role,
+                    epoch,
+                    tablets
+                )
+                .into_bytes(),
+                actions: Vec::new(),
+            };
+        }
+
         if method == "POST" && path == "/checkpoint" {
             let mut actions = Vec::new();
             if self.config.s3_enabled() {

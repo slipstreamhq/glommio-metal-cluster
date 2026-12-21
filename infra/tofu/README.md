@@ -1,0 +1,89 @@
+# OpenTofu AWS Deployment (`infra/tofu/`)
+
+Declarative OpenTofu / Terraform (`>= 1.8`, `hashicorp/aws ~> 5.80`) deployment for a realistic 3-AZ AWS Nitro bare-metal Glommio cluster with a single Application Load Balancer routing both the cluster API and the Flink-style observer Web UI.
+
+## Architecture
+
+```text
+Operator / Edge (allow_cidrs, optional AWS WAFv2 + ACM HTTPS :443)
+   |
+   v
+Application Load Balancer (Public Subnets across 3 AZs)
+   |-- default (/, /kv/*, /checkpoint) --> Bare-Metal Cluster TG (:8080)
+   |     health check: GET :9644/_glommio/health (dedicated admin port)
+   |
+   `-- /_observer & /_observer/* --------> Tiny Observer TG (:9090)
+         health check: GET /_observer/healthz
+                 |                                      |
+                 v                                      v
+  Private Subnets (3 AZs, ZERO public IPs)     Tiny Observer Host (t3.nano Spot)
+  - 3+ bare-metal UEFI EC2 Nitro nodes         - Amazon Linux 2023, zero SSH
+  - Dedicated 8 GiB encrypted gp3 NVMe WAL     - Inbound ONLY from ALB SG (:9090)
+  - SWIM (:7946) + Raft (:7947) private mesh   - Polls private :9644, S3, EC2 API
+  - IMDSv2 required (hop limit = 1)
+                 |                                      |
+                 `------------+-------------------------'
+                              v
+                S3 VPC Gateway Endpoint ($0/mo)
+                              |
+                              v
+          Private S3 Checkpoint Bucket (AES256, TLS-only)
+```
+
+### Why This Layout Avoids Local Confusion and Keeps Cost Low
+
+- **One URL for both app and observer:** `http://<alb_dns>/` hits the bare-metal UEFI cluster directly, while `http://<alb_dns>/_observer/` opens the live Flink-style Web UI running inside the VPC with zero port conflicts on your laptop.
+- **Zero public IPs on cluster nodes:** All bare-metal UEFI cluster nodes sit in private subnets with no internet route and no NAT Gateway (`$0/mo`). S3 checkpointing and cold-node hydration run over AWS's private backbone through the free S3 VPC Gateway Endpoint.
+- **Strict SG isolation:** The cluster Security Group only accepts `:8080` and `:9644` from the ALB, the observer instance, and peer cluster nodes. The observer Security Group only accepts `:9090` from the ALB (no SSH port open anywhere).
+- **Clean teardown:** `tofu destroy` removes the ALB, WAF (if enabled), observer, cluster nodes, ENIs, VPC endpoint, IAM roles, and VPC cleanly without orphaned resources.
+
+## Prerequisites
+
+1. Authenticate with AWS CLI v2 (`aws login`).
+2. Install [OpenTofu](https://opentofu.org/docs/intro/install/) (`tofu`) or Terraform (`terraform`).
+3. Build the static musl observer binary (avoids host glibc vs Amazon Linux 2023 glibc mismatches) and publish the bare-metal UEFI AMI:
+
+```bash
+# From the repository root:
+rustup target add x86_64-unknown-linux-musl
+cargo build --release --target x86_64-unknown-linux-musl -p glommio-cluster-observer
+
+./scripts/aws-publish-ami.sh
+```
+
+## Deploy
+
+```bash
+cd infra/tofu
+cp terraform.tfvars.example terraform.tfvars
+# Edit terraform.tfvars and set allow_cidrs = ["<your-ip>/32"]
+
+tofu init
+tofu plan
+tofu apply
+```
+
+When `tofu apply` completes, open the printed `observer_ui_url` (`http://<alb_dns>/_observer/`) in your browser.
+
+### Scale Out to 4 Nodes Declaratively
+
+Change `node_count = 4` in `terraform.tfvars` and run `tofu apply`. Node 4 boots cold in private subnet AZ-a with `initial_voters=1,2,3`, joins as a Raft learner, receives `InstallSnapshot`, promotes to voter, and triggers two-phase S3 tablet drain rebalancing live in `/_observer/`.
+
+### Tear Down to `$0`
+
+```bash
+tofu destroy
+```
+
+Remember to also deregister the AMI and EBS snapshot if you want `$0` storage cost (`./scripts/aws-cluster-down.sh --all` cleans up any remaining tagged AMI/snapshots).
+
+## Scaling This Blueprint to Full Enterprise Production
+
+The OpenTofu module already implements private-subnet isolation, IMDSv2 hop-limit 1, TLS-only S3 bucket policy, least-privilege IAM roles, optional ACM TLS 1.3 (`acm_certificate_arn`), and optional regional AWS WAFv2 (`enable_waf = true`). For an internet-facing production deployment, add these layers on top:
+
+1. **Edge Defense (CloudFront + WAF + Shield):** Put Amazon CloudFront with a custom Route 53 domain and AWS WAF (Bot Control + rate limiting) in front of the ALB, and restrict `allow_cidrs` to the AWS-managed CloudFront origin prefix list plus a secret origin-verify header checked on the ALB listener.
+2. **Separate Internal vs Public Access for `/_observer/`:** In production, do not expose `/_observer/` on the public customer ALB at all. Put the observer behind a second **internal ALB** accessible only over AWS Verified Access, Tailscale/WireGuard VPN, or Cognito/OIDC ALB authentication (`authenticate-oidc`).
+3. **Move the Observer Into Private Subnets Too:** Add a VPC Interface Endpoint for `ec2` (or drop EC2 API polling in favor of CloudWatch/Prometheus metrics) so the observer also has zero public IP, and run it as an ECS Fargate task or small ASG (`min=1, max=2`) instead of a single EC2 instance.
+4. **Server-Side Partition Forwarding on `:8080`:** Because an ALB spreads client requests round-robin across nodes, add internal HTTP forwarding inside `metal-node` so a request landing on a non-owner node proxies to the owning node over the private VPC instead of returning `409 Conflict` with an `owner_node` hint.
+5. **Compute & Storage Resilience:** Set `use_spot = false` (or mixed On-Demand base + Spot capacity), move cluster nodes to local NVMe Instance Store families (`i4i.large` / `c5d.large` / `c7gd.medium`) for sub-50 us FUA WAL latency, set `force_destroy_bucket = false` with S3 versioning + lifecycle retention, and move OpenTofu state to an encrypted S3 backend (`versions.tf`).
+6. **Observability & Alerting:** Scrape `:9644/_glommio/metrics` with Amazon Managed Prometheus (or Grafana Agent inside the private VPC), alert on Raft leaderless windows, SWIM quarantine events, S3 PUT failures, and NVMe FUA p99 latency, and export ALB access logs and WAF logs to a dedicated audit S3 bucket.

@@ -33,6 +33,7 @@ const MAX_S3_HISTORY: usize = 120;
 #[derive(Clone, Debug)]
 struct ObserverArgs {
     listen: String,
+    base_path: String,
     seeds: Vec<String>,
     admin_prefix: String,
     poll_ms: u64,
@@ -52,6 +53,7 @@ impl Default for ObserverArgs {
     fn default() -> Self {
         Self {
             listen: String::from("127.0.0.1:9090"),
+            base_path: String::new(),
             seeds: Vec::new(),
             admin_prefix: String::from(DEFAULT_ADMIN_PREFIX),
             poll_ms: 350,
@@ -78,6 +80,11 @@ impl ObserverArgs {
                 "--listen" => {
                     if let Some(v) = it.next() {
                         cfg.listen = v;
+                    }
+                }
+                "--base-path" => {
+                    if let Some(v) = it.next() {
+                        cfg.base_path = normalize_base_path(&v);
                     }
                 }
                 "--seeds" => {
@@ -134,6 +141,7 @@ impl ObserverArgs {
                         "glommio-cluster-observer\n\
                          Options:\n\
                          \t--listen <host:port>          Web UI listen address (default 127.0.0.1:9090)\n\
+                         \t--base-path <prefix>          Optional reverse-proxy URL prefix (e.g. /_observer)\n\
                          \t--seeds <url1,url2,...>       Comma-separated node admin base URLs\n\
                          \t--admin-prefix <path>         Node admin prefix (default /_glommio)\n\
                          \t--poll-ms <ms>                Poll interval in ms (default 350)\n\
@@ -810,7 +818,34 @@ fn handle_client(mut stream: TcpStream, shared: Arc<RwLock<ObserverState>>, args
     let raw_path = parts.next().unwrap_or("/");
     let path = raw_path.split('?').next().unwrap_or(raw_path);
 
-    match (method, path) {
+    let routed_path = match strip_base_path(&args.base_path, path) {
+        BasePathMatch::ExactPrefixRedirect(loc) => {
+            let hdr = format!(
+                "HTTP/1.1 302 Found\r\n\
+                 Location: {loc}\r\n\
+                 Content-Length: 0\r\n\
+                 Connection: close\r\n\r\n"
+            );
+            let _ = stream.write_all(hdr.as_bytes());
+            let _ = stream.flush();
+            return;
+        }
+        BasePathMatch::Matched(p) => p,
+        BasePathMatch::NotFound => {
+            send_http(&mut stream, "404 Not Found", "text/plain", b"not found\n");
+            return;
+        }
+    };
+
+    match (method, routed_path) {
+        ("GET", "/healthz") => {
+            send_http(
+                &mut stream,
+                "200 OK",
+                "application/json",
+                b"{\"ok\":true,\"service\":\"glommio-cluster-observer\"}\n",
+            );
+        }
         ("GET", "/") | ("GET", "/index.html") => {
             send_http(
                 &mut stream,
@@ -831,6 +866,7 @@ fn handle_client(mut stream: TcpStream, shared: Arc<RwLock<ObserverState>>, args
             let hdr = "HTTP/1.1 200 OK\r\n\
                        Content-Type: text/event-stream\r\n\
                        Cache-Control: no-cache\r\n\
+                       X-Accel-Buffering: no\r\n\
                        Connection: keep-alive\r\n\r\n";
             if stream.write_all(hdr.as_bytes()).is_err() {
                 return;
@@ -978,6 +1014,42 @@ fn send_http(stream: &mut TcpStream, status: &str, content_type: &str, body: &[u
     let _ = stream.write_all(hdr.as_bytes());
     let _ = stream.write_all(body);
     let _ = stream.flush();
+}
+
+fn normalize_base_path(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() || trimmed == "/" {
+        String::new()
+    } else if trimmed.starts_with('/') {
+        trimmed.to_owned()
+    } else {
+        format!("/{trimmed}")
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum BasePathMatch<'a> {
+    Matched(&'a str),
+    ExactPrefixRedirect(String),
+    NotFound,
+}
+
+fn strip_base_path<'a>(base_path: &str, path: &'a str) -> BasePathMatch<'a> {
+    if path == "/healthz" {
+        return BasePathMatch::Matched("/healthz");
+    }
+    if base_path.is_empty() {
+        return BasePathMatch::Matched(path);
+    }
+    if path == base_path {
+        return BasePathMatch::ExactPrefixRedirect(format!("{base_path}/"));
+    }
+    if let Some(rest) = path.strip_prefix(base_path)
+        && rest.starts_with('/')
+    {
+        return BasePathMatch::Matched(rest);
+    }
+    BasePathMatch::NotFound
 }
 
 fn extract_url_host(url: &str) -> Option<&str> {
@@ -1171,6 +1243,34 @@ mod tests {
         assert_eq!(
             rewrite_url_host("http://172.31.28.245:9644/_glommio", "13.48.10.20"),
             "http://13.48.10.20:9644/_glommio"
+        );
+    }
+
+    #[test]
+    fn base_path_routing_supports_alb_subpath_and_root() {
+        assert_eq!(normalize_base_path("/_observer/"), "/_observer");
+        assert_eq!(normalize_base_path("_observer"), "/_observer");
+        assert_eq!(normalize_base_path("/"), "");
+        assert_eq!(strip_base_path("", "/api/stream"), BasePathMatch::Matched("/api/stream"));
+        assert_eq!(
+            strip_base_path("/_observer", "/_observer"),
+            BasePathMatch::ExactPrefixRedirect(String::from("/_observer/"))
+        );
+        assert_eq!(
+            strip_base_path("/_observer", "/_observer/"),
+            BasePathMatch::Matched("/")
+        );
+        assert_eq!(
+            strip_base_path("/_observer", "/_observer/api/stream"),
+            BasePathMatch::Matched("/api/stream")
+        );
+        assert_eq!(
+            strip_base_path("/_observer", "/healthz"),
+            BasePathMatch::Matched("/healthz")
+        );
+        assert_eq!(
+            strip_base_path("/_observer", "/kv/foo"),
+            BasePathMatch::NotFound
         );
     }
 }

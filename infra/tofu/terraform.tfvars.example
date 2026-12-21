@@ -1,0 +1,24 @@
+# Copy to terraform.tfvars (gitignored) and replace allow_cidrs with your public IP/32:
+#   curl -fsS https://checkip.amazonaws.com
+
+aws_region   = "eu-north-1"
+cluster_name = "metal-aws-demo"
+
+# Required: restrict ALB access to your workstation IP, corporate VPN, or CloudFront prefix.
+allow_cidrs = ["YOUR_PUBLIC_IP/32"]
+
+# Bare-metal UEFI cluster nodes (3 private-subnet AZs, zero public IPs).
+node_count         = 3
+node_instance_type = "t3.small"
+node_arch          = "x86_64"
+use_spot           = true
+
+# Tiny observer UI instance behind the same ALB at http://<alb_dns>/_observer/
+enable_observer_instance = true
+observer_instance_type   = "t3.nano"
+observer_base_path       = "/_observer"
+
+# Optional production hardening toggles:
+# acm_certificate_arn = "arn:aws:acm:eu-north-1:123456789012:certificate/..."
+# enable_waf          = true
+# force_destroy_bucket = false

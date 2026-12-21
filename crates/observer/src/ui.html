@@ -123,8 +123,8 @@
     <div class="kpi"><span class="lbl">S3 Objects</span><span id="kpiS3" class="val">0</span></div>
   </div>
   <div class="controls">
-    <button class="accent" onclick="postAction('/api/write-batch')">Write 16 Keys</button>
-    <button onclick="postAction('/api/checkpoint')">S3 Checkpoint Now</button>
+    <button class="accent" onclick="postAction('api/write-batch')">Write 16 Keys</button>
+    <button onclick="postAction('api/checkpoint')">S3 Checkpoint Now</button>
     <button id="btnSpawn" style="display:none" class="accent" onclick="spawnNextNode()">+ Spawn Node</button>
   </div>
 </header>
@@ -238,7 +238,7 @@ async function spawnNextNode() {
   const ids = (lastState?.nodes || []).map(n => n.node_id);
   let nextId = 4;
   while (ids.includes(nextId) && nextId < 16) nextId++;
-  await postAction('/api/control/spawn/' + nextId);
+  await postAction('api/control/spawn/' + nextId);
 }
 
 function renderTopoSvg(st) {
@@ -341,9 +341,9 @@ function render(st) {
     const roleCls = !n.online ? 'b-offline' : (role === 'Leader' ? 'b-leader' : 'b-follower');
     const owned = (st.tablets || []).filter(t => t.owner_node === n.node_id).length;
     const killBtn = st.control_enabled && n.online
-      ? `<button class="danger" style="padding:3px 8px;font-size:10px" onclick="postAction('/api/control/kill/${n.node_id}')">Kill -9</button>`
+      ? `<button class="danger" style="padding:3px 8px;font-size:10px" onclick="postAction('api/control/kill/${n.node_id}')">Kill -9</button>`
       : (st.control_enabled && !n.online
-        ? `<button class="accent" style="padding:3px 8px;font-size:10px" onclick="postAction('/api/control/spawn/${n.node_id}')">Restart</button>`
+        ? `<button class="accent" style="padding:3px 8px;font-size:10px" onclick="postAction('api/control/spawn/${n.node_id}')">Restart</button>`
         : '');
     return `<div class="node-card ${n.online ? '' : 'offline'}" style="border-left-color:${nodeColor(n.node_id)}">
       <div class="node-top">
@@ -428,7 +428,7 @@ function render(st) {
 
 function connectStream() {
   const dot = document.getElementById('connDot');
-  const es = new EventSource('/api/stream');
+  const es = new EventSource('api/stream');
   es.onopen = () => dot.classList.remove('off');
   es.onmessage = (e) => {
     dot.classList.remove('off');

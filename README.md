@@ -43,6 +43,14 @@ Launch 3 bare-metal UEFI VMs and open the live Web UI on `http://127.0.0.1:9090`
 
 ## Deploying a 3-AZ Cluster on AWS EC2 Nitro
 
+### Recommended: Declarative OpenTofu (`infra/tofu/`)
+
+Provisions an isolated 3-AZ VPC (bare-metal UEFI nodes in **private subnets with zero public IPs**, free S3 VPC Gateway Endpoint, single Application Load Balancer with optional ACM HTTPS and AWS WAFv2, and a tiny `t3.nano` observer instance routed behind the same ALB at `/_observer/`):
+
+See [`infra/tofu/README.md`](infra/tofu/README.md) for the full architecture diagram, deployment steps (`tofu init` / `tofu apply` / `tofu destroy`), and enterprise hardening guide.
+
+### Quick CLI Scripts (Zero-LB Demo)
+
 All scripts are secret-free and rely on standard AWS CLI v2 credentials (`aws login`).
 
 ```bash
