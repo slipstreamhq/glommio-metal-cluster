@@ -23,6 +23,7 @@ use alloc::{collections::BTreeMap, format, string::String, vec::Vec};
 use glommio_metal_cluster_core::{
     AppContext, AppOutcome, AppRequest, AppResponse, KeyRoute, MetalApp, PartitionState,
 };
+use serde::Serialize;
 
 const TICKER_SNAP_MAGIC: [u8; 4] = *b"TKR1";
 
@@ -165,11 +166,30 @@ impl TickerApp {
         tablet_id: u32,
         epoch: u64,
     ) -> Vec<u8> {
-        format!(
-            "{{\"symbol\":\"{sym}\",\"price_cents\":{},\"volume\":{},\"trades\":{},\"delta_bps\":{},\"owner_node\":{node_id},\"az\":\"{az}\",\"tablet\":{tablet_id},\"epoch\":{epoch}}}\n",
-            q.price_cents, q.volume, q.trades, q.last_delta_bps
-        )
-        .into_bytes()
+        #[derive(Serialize)]
+        struct QuoteJson<'a> {
+            symbol: &'a str,
+            price_cents: u64,
+            volume: u64,
+            trades: u64,
+            delta_bps: i32,
+            owner_node: u32,
+            az: &'a str,
+            tablet: u32,
+            epoch: u64,
+        }
+        serde_json::to_vec(&QuoteJson {
+            symbol: sym,
+            price_cents: q.price_cents,
+            volume: q.volume,
+            trades: q.trades,
+            delta_bps: q.last_delta_bps,
+            owner_node: node_id,
+            az,
+            tablet: tablet_id,
+            epoch,
+        })
+        .unwrap_or_else(|_| b"{}".to_vec())
     }
 }
 
@@ -190,26 +210,40 @@ impl MetalApp for TickerApp {
         }
 
         if req.method == "GET" && req.path == "/api/info" {
-            return AppOutcome::Respond(AppResponse::ok_json(
-                format!(
-                    "{{\"service\":\"{}\",\"cluster\":\"{}\",\"node_id\":{},\"az\":\"{}\",\"raft_role\":\"{}\",\"topology_epoch\":{},\"num_tablets\":{}}}\n",
-                    self.service_name(),
-                    ctx.cluster_name(),
-                    ctx.node_id(),
-                    ctx.az(),
-                    ctx.raft_role_str(),
-                    ctx.topology_epoch(),
-                    ctx.num_tablets()
-                )
-                .into_bytes(),
-            ));
+            #[derive(Serialize)]
+            struct TickerInfo<'a> {
+                service: &'static str,
+                cluster: &'a str,
+                node_id: u32,
+                az: &'a str,
+                raft_role: &'static str,
+                topology_epoch: u64,
+                num_tablets: u32,
+            }
+            let body = serde_json::to_vec(&TickerInfo {
+                service: self.service_name(),
+                cluster: ctx.cluster_name(),
+                node_id: ctx.node_id(),
+                az: ctx.az(),
+                raft_role: ctx.raft_role_str(),
+                topology_epoch: ctx.topology_epoch(),
+                num_tablets: ctx.num_tablets(),
+            })
+            .unwrap_or_else(|_| b"{}".to_vec());
+            return AppOutcome::Respond(AppResponse::ok_json(body));
         }
 
         if req.method == "POST" && req.path == "/checkpoint" {
+            #[derive(Serialize)]
+            struct CheckpointResp {
+                triggered_checkpoints: usize,
+            }
             let count = ctx.trigger_checkpoints();
-            return AppOutcome::Respond(AppResponse::ok_json(
-                format!("{{\"triggered_checkpoints\":{count}}}\n").into_bytes(),
-            ));
+            let body = serde_json::to_vec(&CheckpointResp {
+                triggered_checkpoints: count,
+            })
+            .unwrap_or_else(|_| b"{}".to_vec());
+            return AppOutcome::Respond(AppResponse::ok_json(body));
         }
 
         if let Some(sym_raw) = req.path.strip_prefix("/api/quote/") {

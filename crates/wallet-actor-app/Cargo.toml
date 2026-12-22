@@ -10,13 +10,16 @@ description            = "Pure #![no_std], #![forbid(unsafe_code)] portable acto
 
 [features]
 default = []
-std     = ["actor-core/std"]
+std     = ["actor-core/std", "http1-core/std", "serde/std", "serde_json/std"]
 
 [dependencies]
 actor-core = { git = "https://github.com/slipstreamhq/actor-core.git", rev = "945c8a4", default-features = false }
+http1-core = { git = "https://github.com/slipstreamhq/http1-core.git", rev = "1a699c6", default-features = false }
+serde      = { version = "1", default-features = false, features = ["alloc", "derive"] }
+serde_json = { version = "1", default-features = false, features = ["alloc"] }
 
 [dev-dependencies]
 actor-core     = { git = "https://github.com/slipstreamhq/actor-core.git", rev = "945c8a4", features = ["sim", "std"] }
-actor-store-s3 = { git = "https://github.com/slipstreamhq/s3-core.git", rev = "203abe3", features = ["std"] }
-s3-tokio       = { git = "https://github.com/slipstreamhq/s3-core.git", rev = "203abe3" }
+actor-store-s3 = { git = "https://github.com/slipstreamhq/s3-core.git", rev = "15f60e8", features = ["std"] }
+s3-tokio       = { git = "https://github.com/slipstreamhq/s3-core.git", rev = "15f60e8" }
 tokio          = { version = "1", features = ["macros", "rt", "time"] }

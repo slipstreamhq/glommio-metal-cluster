@@ -18,36 +18,49 @@
 extern crate alloc;
 
 use alloc::{format, string::String, vec::Vec};
-use core::fmt::Write as _;
 
+pub use http1_core::HttpResponse as PgCrudResponse;
 use pg_client_core::portable::{PgParam, PgRow, PgWireError, SqlExecutor};
+use serde::{Deserialize, Serialize};
 
-/// HTTP response produced by [`handle_http_request`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PgCrudResponse {
-    /// HTTP status line suffix (for example `"200 OK"`, `"201 Created"`, `"404 Not Found"`).
-    pub status: &'static str,
-    /// MIME content type.
-    pub content_type: &'static str,
-    /// Response body bytes.
-    pub body: Vec<u8>,
+#[derive(Serialize)]
+struct ItemJson {
+    id: i64,
+    name: String,
+    qty: i64,
 }
 
-impl PgCrudResponse {
-    fn json(status: &'static str, body: String) -> Self {
-        Self {
-            status,
-            content_type: "application/json",
-            body: body.into_bytes(),
-        }
-    }
+#[derive(Deserialize)]
+struct ItemPayload {
+    #[serde(default)]
+    name: String,
+    #[serde(default = "default_qty")]
+    qty: i64,
+}
 
-    fn err(status: &'static str, msg: &str) -> Self {
-        let mut out = String::from("{\"error\":\"");
-        push_json_escaped(&mut out, msg);
-        out.push_str("\"}");
-        Self::json(status, out)
+const fn default_qty() -> i64 {
+    1
+}
+
+#[derive(Serialize)]
+struct DeletedJson {
+    deleted: bool,
+    id: i64,
+}
+
+fn json_ok<T: Serialize>(status: &'static str, value: &T) -> PgCrudResponse {
+    match serde_json::to_vec(value) {
+        Ok(body) => PgCrudResponse::json(status, body),
+        Err(err) => PgCrudResponse::internal_error(&format!("json serialize error: {err}")),
     }
+}
+
+fn row_to_item(row: &PgRow) -> Result<ItemJson, PgWireError> {
+    Ok(ItemJson {
+        id: row.get_i64(0)?,
+        name: String::from(row.get_str(1)?),
+        qty: row.get_i64(2)?,
+    })
 }
 
 /// Ensures the `metal_items` table exists in PostgreSQL.
@@ -90,37 +103,31 @@ pub async fn handle_http_request(
         ),
         ("GET", "/health") => match exec.query_one("SELECT 1", &[]).await {
             Ok(_) => PgCrudResponse::json("200 OK", String::from("{\"ok\":true,\"db\":\"connected\"}")),
-            Err(err) => PgCrudResponse::err("503 Service Unavailable", &format!("{err}")),
+            Err(err) => PgCrudResponse::service_unavailable(&format!("{err}")),
         },
         ("GET", "/items") => match exec
             .query("SELECT id, name, qty FROM metal_items ORDER BY id ASC", &[])
             .await
         {
             Ok(rows) => {
-                let mut out = String::from("[");
-                for (i, row) in rows.iter().enumerate() {
-                    if i > 0 {
-                        out.push(',');
-                    }
-                    match format_item_json(row) {
-                        Ok(obj) => out.push_str(&obj),
-                        Err(err) => {
-                            return PgCrudResponse::err("500 Internal Server Error", &format!("{err}"));
-                        }
+                let mut items = Vec::with_capacity(rows.len());
+                for row in &rows {
+                    match row_to_item(row) {
+                        Ok(item) => items.push(item),
+                        Err(err) => return PgCrudResponse::internal_error(&format!("{err}")),
                     }
                 }
-                out.push(']');
-                PgCrudResponse::json("200 OK", out)
+                json_ok("200 OK", &items)
             }
-            Err(err) => PgCrudResponse::err("500 Internal Server Error", &format!("{err}")),
+            Err(err) => PgCrudResponse::internal_error(&format!("{err}")),
         },
         ("POST", "/items") => {
             let Ok(text) = core::str::from_utf8(body) else {
-                return PgCrudResponse::err("400 Bad Request", "request body must be UTF-8");
+                return PgCrudResponse::bad_request("request body must be UTF-8");
             };
             let (name, qty) = parse_item_payload(text);
             if name.is_empty() {
-                return PgCrudResponse::err("400 Bad Request", "item name is required");
+                return PgCrudResponse::bad_request("item name is required");
             }
             match exec
                 .query_one(
@@ -129,21 +136,21 @@ pub async fn handle_http_request(
                 )
                 .await
             {
-                Ok(row) => match format_item_json(&row) {
-                    Ok(obj) => PgCrudResponse::json("201 Created", obj),
-                    Err(err) => PgCrudResponse::err("500 Internal Server Error", &format!("{err}")),
+                Ok(row) => match row_to_item(&row) {
+                    Ok(item) => json_ok("201 Created", &item),
+                    Err(err) => PgCrudResponse::internal_error(&format!("{err}")),
                 },
-                Err(err) => PgCrudResponse::err("500 Internal Server Error", &format!("{err}")),
+                Err(err) => PgCrudResponse::internal_error(&format!("{err}")),
             }
         }
         _ => {
             if let Some(id_str) = clean_path.strip_prefix("/items/") {
                 let Ok(id) = id_str.parse::<i64>() else {
-                    return PgCrudResponse::err("400 Bad Request", "invalid numeric item id");
+                    return PgCrudResponse::bad_request("invalid numeric item id");
                 };
                 return handle_item_by_id(exec, method, id, body).await;
             }
-            PgCrudResponse::err("404 Not Found", "route not found")
+            PgCrudResponse::not_found("route not found")
         }
     }
 }
@@ -162,20 +169,20 @@ async fn handle_item_by_id(
             )
             .await
         {
-            Ok(Some(row)) => match format_item_json(&row) {
-                Ok(obj) => PgCrudResponse::json("200 OK", obj),
-                Err(err) => PgCrudResponse::err("500 Internal Server Error", &format!("{err}")),
+            Ok(Some(row)) => match row_to_item(&row) {
+                Ok(item) => json_ok("200 OK", &item),
+                Err(err) => PgCrudResponse::internal_error(&format!("{err}")),
             },
-            Ok(None) => PgCrudResponse::err("404 Not Found", "item not found"),
-            Err(err) => PgCrudResponse::err("500 Internal Server Error", &format!("{err}")),
+            Ok(None) => PgCrudResponse::not_found("item not found"),
+            Err(err) => PgCrudResponse::internal_error(&format!("{err}")),
         },
         "PUT" => {
             let Ok(text) = core::str::from_utf8(body) else {
-                return PgCrudResponse::err("400 Bad Request", "request body must be UTF-8");
+                return PgCrudResponse::bad_request("request body must be UTF-8");
             };
             let (name, qty) = parse_item_payload(text);
             if name.is_empty() {
-                return PgCrudResponse::err("400 Bad Request", "item name is required");
+                return PgCrudResponse::bad_request("item name is required");
             }
             match exec
                 .query_opt(
@@ -184,103 +191,36 @@ async fn handle_item_by_id(
                 )
                 .await
             {
-                Ok(Some(row)) => match format_item_json(&row) {
-                    Ok(obj) => PgCrudResponse::json("200 OK", obj),
-                    Err(err) => PgCrudResponse::err("500 Internal Server Error", &format!("{err}")),
+                Ok(Some(row)) => match row_to_item(&row) {
+                    Ok(item) => json_ok("200 OK", &item),
+                    Err(err) => PgCrudResponse::internal_error(&format!("{err}")),
                 },
-                Ok(None) => PgCrudResponse::err("404 Not Found", "item not found"),
-                Err(err) => PgCrudResponse::err("500 Internal Server Error", &format!("{err}")),
+                Ok(None) => PgCrudResponse::not_found("item not found"),
+                Err(err) => PgCrudResponse::internal_error(&format!("{err}")),
             }
         }
         "DELETE" => match exec
             .execute("DELETE FROM metal_items WHERE id = $1", &[PgParam::Int8(id)])
             .await
         {
-            Ok(0) => PgCrudResponse::err("404 Not Found", "item not found"),
-            Ok(_) => PgCrudResponse::json("200 OK", format!("{{\"deleted\":true,\"id\":{id}}}")),
-            Err(err) => PgCrudResponse::err("500 Internal Server Error", &format!("{err}")),
+            Ok(0) => PgCrudResponse::not_found("item not found"),
+            Ok(_) => json_ok("200 OK", &DeletedJson { deleted: true, id }),
+            Err(err) => PgCrudResponse::internal_error(&format!("{err}")),
         },
-        _ => PgCrudResponse::err("405 Method Not Allowed", "method not allowed"),
-    }
-}
-
-fn format_item_json(row: &PgRow) -> Result<String, PgWireError> {
-    let id = row.get_i64(0)?;
-    let name = row.get_str(1)?;
-    let qty = row.get_i64(2)?;
-    let mut out = String::with_capacity(name.len() + 48);
-    let _ = write!(out, "{{\"id\":{id},\"name\":\"");
-    push_json_escaped(&mut out, name);
-    let _ = write!(out, "\",\"qty\":{qty}}}");
-    Ok(out)
-}
-
-fn push_json_escaped(out: &mut String, s: &str) {
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
-        }
+        _ => PgCrudResponse::method_not_allowed(),
     }
 }
 
 fn parse_item_payload(raw: &str) -> (String, i64) {
     let trimmed = raw.trim();
     if trimmed.starts_with('{') {
-        let name = extract_json_string(trimmed, "name").unwrap_or_default();
-        let qty = extract_json_i64(trimmed, "qty").unwrap_or(1);
-        (name, qty)
+        match serde_json::from_str::<ItemPayload>(trimmed) {
+            Ok(p) => (p.name, p.qty),
+            Err(_) => (String::new(), 1),
+        }
     } else {
         (String::from(trimmed), 1)
     }
-}
-
-fn extract_json_string(json: &str, key: &str) -> Option<String> {
-    let needle = format!("\"{key}\"");
-    let pos = json.find(&needle)?;
-    let rest = &json[pos + needle.len()..];
-    let colon = rest.find(':')?;
-    let after = rest[colon + 1..].trim_start();
-    let body = after.strip_prefix('"')?;
-    let mut out = String::new();
-    let mut chars = body.chars();
-    while let Some(c) = chars.next() {
-        if c == '"' {
-            return Some(out);
-        }
-        if c == '\\' {
-            match chars.next()? {
-                '"' => out.push('"'),
-                '\\' => out.push('\\'),
-                'n' => out.push('\n'),
-                'r' => out.push('\r'),
-                't' => out.push('\t'),
-                other => out.push(other),
-            }
-        } else {
-            out.push(c);
-        }
-    }
-    None
-}
-
-fn extract_json_i64(json: &str, key: &str) -> Option<i64> {
-    let needle = format!("\"{key}\"");
-    let pos = json.find(&needle)?;
-    let rest = &json[pos + needle.len()..];
-    let colon = rest.find(':')?;
-    let after = rest[colon + 1..].trim_start();
-    let end = after
-        .find(|c: char| !(c.is_ascii_digit() || c == '-'))
-        .unwrap_or(after.len());
-    after[..end].parse::<i64>().ok()
 }
 
 #[cfg(test)]

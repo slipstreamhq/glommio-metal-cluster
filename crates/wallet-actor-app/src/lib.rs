@@ -15,13 +15,14 @@
 extern crate alloc;
 
 use alloc::{format, string::String, vec::Vec};
-use core::fmt::Write as _;
 
 use actor_core::{
     ActorRuntime, Codec, CodecError, ConflictAction, DurableStateActor, DurableStateAdapter,
     DurableStateConfig, EntityConfig, LocalShardRegion, NodeId, PollBoundary, ReplyTo, ShardId,
     StateContext, StateEffect, StateStore,
 };
+pub use http1_core::HttpResponse as WalletHttpResponse;
+use serde::{Deserialize, Serialize};
 
 /// Durable wallet entity state persisted in any [`StateStore`] (S3, Postgres, or memory).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -33,7 +34,7 @@ pub struct WalletState {
 }
 
 /// Typed reply returned by [`WalletActor`] after durable state commit.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct WalletReply {
     /// Wallet identifier (`"alice"`, `"bob"`, ...).
     pub id: String,
@@ -275,61 +276,22 @@ where
     )
 }
 
-/// HTTP response produced by [`handle_wallet_http`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct WalletHttpResponse {
-    /// HTTP status line suffix (`"200 OK"`, `"400 Bad Request"`, `"409 Conflict"`, ...).
-    pub status: &'static str,
-    /// MIME content type.
-    pub content_type: &'static str,
-    /// JSON response body bytes.
-    pub body: Vec<u8>,
+#[derive(Deserialize)]
+struct AmountPayload {
+    amount: i64,
 }
 
-impl WalletHttpResponse {
-    fn json(status: &'static str, body: String) -> Self {
-        Self {
-            status,
-            content_type: "application/json",
-            body: body.into_bytes(),
-        }
+fn wallet_json_ok(r: &WalletReply) -> WalletHttpResponse {
+    match serde_json::to_vec(r) {
+        Ok(body) => WalletHttpResponse::ok_json(body),
+        Err(err) => WalletHttpResponse::internal_error(&format!("json serialize error: {err}")),
     }
-
-    fn err(status: &'static str, msg: &str) -> Self {
-        let mut out = String::from("{\"error\":\"");
-        for ch in msg.chars() {
-            match ch {
-                '"' => out.push_str("\\\""),
-                '\\' => out.push_str("\\\\"),
-                c => out.push(c),
-            }
-        }
-        out.push_str("\"}");
-        Self::json(status, out)
-    }
-}
-
-fn format_wallet_json(r: &WalletReply) -> String {
-    let mut out = String::with_capacity(96);
-    let _ = write!(
-        out,
-        "{{\"id\":\"{}\",\"balance\":{},\"tx_count\":{},\"version\":{}}}",
-        r.id, r.balance, r.tx_count, r.version
-    );
-    out
 }
 
 fn parse_amount(body: &[u8]) -> Option<i64> {
     let s = core::str::from_utf8(body).ok()?.trim();
     if s.starts_with('{') {
-        let pos = s.find("\"amount\"")?;
-        let rest = &s[pos + 8..];
-        let colon = rest.find(':')?;
-        let after = rest[colon + 1..].trim_start();
-        let end = after
-            .find(|c: char| !(c.is_ascii_digit() || c == '-'))
-            .unwrap_or(after.len());
-        after[..end].parse::<i64>().ok()
+        serde_json::from_str::<AmountPayload>(s).ok().map(|p| p.amount)
     } else {
         s.parse::<i64>().ok()
     }
@@ -356,24 +318,23 @@ where
 {
     let clean = path.split('?').next().unwrap_or(path);
     if method == "GET" && (clean == "/" || clean == "/health") {
-        return WalletHttpResponse::json(
-            "200 OK",
-            String::from("{\"ok\":true,\"service\":\"glommio-metal-wallet\",\"store\":\"actor-store-s3\"}"),
+        return WalletHttpResponse::ok_json(
+            b"{\"ok\":true,\"service\":\"glommio-metal-wallet\",\"store\":\"actor-store-s3\"}".to_vec(),
         );
     }
     let Some(rest) = clean.strip_prefix("/wallets/") else {
-        return WalletHttpResponse::err("404 Not Found", "route not found");
+        return WalletHttpResponse::not_found("route not found");
     };
     let mut parts = rest.split('/');
     let Some(wallet_id) = parts.next() else {
-        return WalletHttpResponse::err("400 Bad Request", "missing wallet id");
+        return WalletHttpResponse::bad_request("missing wallet id");
     };
     if wallet_id.is_empty() {
-        return WalletHttpResponse::err("400 Bad Request", "empty wallet id");
+        return WalletHttpResponse::bad_request("empty wallet id");
     }
     let action = parts.next();
     if parts.next().is_some() {
-        return WalletHttpResponse::err("404 Not Found", "route not found");
+        return WalletHttpResponse::not_found("route not found");
     }
 
     let id = String::from(wallet_id);
@@ -382,12 +343,12 @@ where
             .ask(id, |reply: ReplyTo<WalletReply>| WalletMsg::GetBalance { reply })
             .await
         {
-            Ok(w) => WalletHttpResponse::json("200 OK", format_wallet_json(&w)),
-            Err(err) => WalletHttpResponse::err("500 Internal Server Error", &format!("{err:?}")),
+            Ok(w) => wallet_json_ok(&w),
+            Err(err) => WalletHttpResponse::internal_error(&format!("{err:?}")),
         },
         ("POST", Some("credit")) => {
             let Some(amount) = parse_amount(body) else {
-                return WalletHttpResponse::err("400 Bad Request", "invalid credit amount");
+                return WalletHttpResponse::bad_request("invalid credit amount");
             };
             match region
                 .ask(id, |reply: ReplyTo<Result<WalletReply, String>>| {
@@ -395,14 +356,14 @@ where
                 })
                 .await
             {
-                Ok(Ok(w)) => WalletHttpResponse::json("200 OK", format_wallet_json(&w)),
-                Ok(Err(msg)) => WalletHttpResponse::err("400 Bad Request", &msg),
-                Err(err) => WalletHttpResponse::err("500 Internal Server Error", &format!("{err:?}")),
+                Ok(Ok(w)) => wallet_json_ok(&w),
+                Ok(Err(msg)) => WalletHttpResponse::bad_request(&msg),
+                Err(err) => WalletHttpResponse::internal_error(&format!("{err:?}")),
             }
         }
         ("POST", Some("debit")) => {
             let Some(amount) = parse_amount(body) else {
-                return WalletHttpResponse::err("400 Bad Request", "invalid debit amount");
+                return WalletHttpResponse::bad_request("invalid debit amount");
             };
             match region
                 .ask(id, |reply: ReplyTo<Result<WalletReply, String>>| {
@@ -410,12 +371,12 @@ where
                 })
                 .await
             {
-                Ok(Ok(w)) => WalletHttpResponse::json("200 OK", format_wallet_json(&w)),
-                Ok(Err(msg)) => WalletHttpResponse::err("409 Conflict", &msg),
-                Err(err) => WalletHttpResponse::err("500 Internal Server Error", &format!("{err:?}")),
+                Ok(Ok(w)) => wallet_json_ok(&w),
+                Ok(Err(msg)) => WalletHttpResponse::conflict(&msg),
+                Err(err) => WalletHttpResponse::internal_error(&format!("{err:?}")),
             }
         }
-        _ => WalletHttpResponse::err("404 Not Found", "route not found"),
+        _ => WalletHttpResponse::not_found("route not found"),
     }
 }
 

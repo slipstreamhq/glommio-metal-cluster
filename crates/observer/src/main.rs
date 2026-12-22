@@ -21,6 +21,10 @@ use glommio_cluster_inspect::{
     ClusterEventInspect, ClusterInspectSnapshot, DEFAULT_ADMIN_PREFIX, S3ActivityInspect,
     TabletInspect,
 };
+use http1_core::{
+    Http1ResponseDecoder, ParsedUrl, encode_request_head, encode_response, find_header_end,
+    parse_request_head,
+};
 use s3_core::{HttpMethod, S3CoreConfig, S3RequestSigner, parse_list_objects_v2_xml};
 use serde::{Deserialize, Serialize};
 
@@ -804,19 +808,28 @@ fn handle_client(mut stream: TcpStream, shared: Arc<RwLock<ObserverState>>, args
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
 
-    let mut req_buf = [0u8; 4096];
-    let Ok(n) = stream.read(&mut req_buf) else {
+    let mut req_buf = Vec::with_capacity(1024);
+    let mut tmp = [0u8; 2048];
+    let hdr_end = loop {
+        if let Some(pos) = find_header_end(&req_buf) {
+            break pos;
+        }
+        if req_buf.len() >= 16 * 1024 {
+            send_http(&mut stream, "400 Bad Request", "text/plain", b"request header too large\n");
+            return;
+        }
+        match stream.read(&mut tmp) {
+            Ok(0) => return,
+            Ok(n) => req_buf.extend_from_slice(&tmp[..n]),
+            Err(_) => return,
+        }
+    };
+    let Ok(head) = parse_request_head(&req_buf[..hdr_end]) else {
+        send_http(&mut stream, "400 Bad Request", "text/plain", b"malformed HTTP request\n");
         return;
     };
-    if n == 0 {
-        return;
-    }
-    let req_str = String::from_utf8_lossy(&req_buf[..n]);
-    let first_line = req_str.lines().next().unwrap_or("");
-    let mut parts = first_line.split_whitespace();
-    let method = parts.next().unwrap_or("GET");
-    let raw_path = parts.next().unwrap_or("/");
-    let path = raw_path.split('?').next().unwrap_or(raw_path);
+    let method = head.method;
+    let path = head.path;
 
     let routed_path = match strip_base_path(&args.base_path, path) {
         BasePathMatch::ExactPrefixRedirect(loc) => {
@@ -907,12 +920,12 @@ fn handle_client(mut stream: TcpStream, shared: Arc<RwLock<ObserverState>>, args
                         send_http(&mut stream, st, "application/json", &body);
                     }
                     Err(e) => {
-                        let msg = format!("{{\"error\":\"{e}\"}}\n");
+                        let body = http1_core::HttpResponse::error_json("502 Bad Gateway", &e).body;
                         send_http(
                             &mut stream,
                             "502 Bad Gateway",
                             "application/json",
-                            msg.as_bytes(),
+                            &body,
                         );
                     }
                 }
@@ -1003,16 +1016,16 @@ fn execute_cluster_checkpoint(shared: &Arc<RwLock<ObserverState>>) -> String {
 }
 
 fn send_http(stream: &mut TcpStream, status: &str, content_type: &str, body: &[u8]) {
-    let hdr = format!(
-        "HTTP/1.1 {status}\r\n\
-         Content-Type: {content_type}\r\n\
-         Content-Length: {}\r\n\
-         Cache-Control: no-cache\r\n\
-         Connection: close\r\n\r\n",
-        body.len()
+    let mut wire = Vec::with_capacity(128 + body.len());
+    encode_response(
+        status,
+        content_type,
+        body,
+        false,
+        Some("no-cache"),
+        &mut wire,
     );
-    let _ = stream.write_all(hdr.as_bytes());
-    let _ = stream.write_all(body);
+    let _ = stream.write_all(&wire);
     let _ = stream.flush();
 }
 
@@ -1085,53 +1098,31 @@ fn rewrite_url_host(url: &str, new_host: &str) -> String {
 /// Parsed HTTP/1.1 response tuple `(status, lowercase_headers, body_bytes)`.
 type HttpResponse = (u16, BTreeMap<String, String>, Vec<u8>);
 
-/// Minimal zero-dependency blocking HTTP/1.1 client for localhost / VPC polling.
+/// Minimal blocking HTTP/1.1 client for localhost / VPC polling backed by [`http1_core`].
 fn http_request(
     method: &str,
     url: &str,
     headers: &[(String, String)],
     body: &[u8],
 ) -> Result<HttpResponse, String> {
-    let rest = url
-        .strip_prefix("http://")
-        .ok_or_else(|| format!("only http:// supported directly: {url}"))?;
-    let slash = rest.find('/').unwrap_or(rest.len());
-    let authority = &rest[..slash];
-    let target = if slash < rest.len() {
-        &rest[slash..]
-    } else {
-        "/"
-    };
-    let (host, port) = if let Some((h, p)) = authority.rsplit_once(':') {
-        (h, p.parse::<u16>().map_err(|_| String::from("bad port"))?)
-    } else {
-        (authority, 80)
-    };
-    let addr: SocketAddr = (host, port)
+    let parsed = ParsedUrl::parse(url).map_err(|e| format!("{e}"))?;
+    if parsed.is_https {
+        return Err(format!("only http:// supported directly: {url}"));
+    }
+    let addr: SocketAddr = (parsed.host.as_str(), parsed.port)
         .to_socket_addrs()
-        .map_err(|e| format!("resolve {authority}: {e}"))?
+        .map_err(|e| format!("resolve {}: {e}", parsed.authority))?
         .next()
-        .ok_or_else(|| format!("no addr for {authority}"))?;
+        .ok_or_else(|| format!("no addr for {}", parsed.authority))?;
     let mut stream =
         TcpStream::connect_timeout(&addr, HTTP_TIMEOUT).map_err(|e| format!("connect: {e}"))?;
     let _ = stream.set_read_timeout(Some(HTTP_TIMEOUT));
     let _ = stream.set_write_timeout(Some(HTTP_TIMEOUT));
 
-    let has_host = headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("host"));
-    let mut req = format!("{method} {target} HTTP/1.1\r\n");
-    if !has_host {
-        req.push_str(&format!("Host: {authority}\r\n"));
-    }
-    for (k, v) in headers {
-        req.push_str(&format!("{k}: {v}\r\n"));
-    }
-    req.push_str("Connection: close\r\n");
-    if !body.is_empty() || matches!(method, "PUT" | "POST") {
-        req.push_str(&format!("Content-Length: {}\r\n", body.len()));
-    }
-    req.push_str("\r\n");
+    let head = encode_request_head(method, &parsed, headers, body.len())
+        .map_err(|e| format!("encode req: {e}"))?;
     stream
-        .write_all(req.as_bytes())
+        .write_all(&head)
         .map_err(|e| format!("write hdr: {e}"))?;
     if !body.is_empty() {
         stream
@@ -1139,43 +1130,31 @@ fn http_request(
             .map_err(|e| format!("write body: {e}"))?;
     }
 
-    let mut raw = Vec::new();
+    let mut decoder = Http1ResponseDecoder::new(method, MAX_HTTP_BODY);
     let mut tmp = [0u8; 8192];
     loop {
         match stream.read(&mut tmp) {
-            Ok(0) => break,
-            Ok(n) => {
-                if raw.len() + n > MAX_HTTP_BODY {
-                    return Err(String::from("HTTP response exceeded size cap"));
-                }
-                raw.extend_from_slice(&tmp[..n]);
+            Ok(0) => {
+                let resp = decoder.finish_eof().map_err(|e| format!("{e}"))?;
+                return Ok((resp.status, resp.headers, resp.body));
             }
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
-            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => break,
+            Ok(n) => {
+                if decoder.feed(&tmp[..n]).map_err(|e| format!("{e}"))? {
+                    let resp = decoder.into_response().map_err(|e| format!("{e}"))?;
+                    return Ok((resp.status, resp.headers, resp.body));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                let resp = decoder.finish_eof().map_err(|err| format!("{err}"))?;
+                return Ok((resp.status, resp.headers, resp.body));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+                let resp = decoder.finish_eof().map_err(|err| format!("{err}"))?;
+                return Ok((resp.status, resp.headers, resp.body));
+            }
             Err(e) => return Err(format!("read: {e}")),
         }
     }
-
-    let hdr_end = raw
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .ok_or_else(|| String::from("malformed HTTP response"))?;
-    let head = std::str::from_utf8(&raw[..hdr_end]).map_err(|_| String::from("bad UTF-8 head"))?;
-    let mut lines = head.split("\r\n");
-    let status_line = lines.next().unwrap_or("");
-    let status = status_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|s| s.parse::<u16>().ok())
-        .ok_or_else(|| format!("bad status line `{status_line}`"))?;
-    let mut resp_headers = BTreeMap::new();
-    for line in lines {
-        if let Some((k, v)) = line.split_once(':') {
-            resp_headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_owned());
-        }
-    }
-    let body_bytes = raw[hdr_end + 4..].to_vec();
-    Ok((status, resp_headers, body_bytes))
 }
 
 #[allow(dead_code)]

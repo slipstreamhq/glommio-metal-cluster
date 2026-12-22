@@ -26,6 +26,7 @@ extern crate alloc;
 
 #[cfg(feature = "actor")]
 pub mod actor_host;
+mod boot_platform;
 pub mod pg;
 mod rss;
 pub mod service;
@@ -35,8 +36,12 @@ pub use crate::service::{
     MetalAsyncService, MetalS3Client, OwnedServiceRequest, ServiceBootContext, ServiceResponse,
     run_uefi_service,
 };
+pub use glommio_cluster_inspect::{
+    ActorInspectState, AdminConfig, AdminMode, AdminRoute, ClusterInspectSnapshot, HealthInspect,
+};
 pub use glommio_metal_net::{MetalDnsResolver, rustls::ClientConfig};
-pub use glommio_metal_runtime::boot::MetalSerial;
+pub use glommio_metal_runtime::{boot::MetalSerial, glommio_core::sync::Semaphore};
+pub use http1_core;
 
 use alloc::{collections::BTreeMap, format, rc::Rc, string::String, sync::Arc, vec, vec::Vec};
 use core::{
@@ -48,46 +53,39 @@ use core::{
     time::Duration,
 };
 
-use glommio_cluster_inspect::{AdminMode, AdminRoute, NvmeInspect};
+use glommio_cluster_inspect::NvmeInspect;
 pub use glommio_metal_cluster_core::{
     AppContext, AppOutcome, AppRequest, AppResponse, ClusterAction, ClusterBootConfig,
     ClusterEngine, KeyRoute, KvApp, KvPartition, LocalShardEngine, MetalApp, NodeRuntimeInfo,
     PartitionHandle, PartitionState, ShardEffect, ShardTopologySnapshot, SimAppCluster,
 };
-#[cfg(target_arch = "x86_64")]
-use glommio_metal_drivers::PciIoPortAccess;
 pub use glommio_metal_drivers::IoTopologyPolicy;
 use glommio_metal_drivers::{
-    DEFAULT_NVME_DMA_PAGES, EcamRegion, MetalBlockDevice, MetalDevices, PciBusAccess, ProbeConfig,
-    collect_pci_mmio_ranges, install_nvme_crash_hook, read_crash_sector, update_crash_uptime_ms,
+    DEFAULT_NVME_DMA_PAGES, MetalBlockDevice, read_crash_sector, update_crash_uptime_ms,
 };
 pub use glommio_metal_hal::uefi_abi::{Handle, Status, SystemTable};
 use glommio_metal_net::{
-    ConnTimeoutConfig, HttpServerConfig, IpChange, MetalAwsTokenRefresher, MetalHttpClient,
-    MetalHttpClientConfig, MetalHttpRequest, MetalHttpWsServer, MetalNetPool, MetalNetStack,
-    MetalNetWorkerSpec, MetalUdpArpGuard, MetalUdpSocket, MetalWallClock, NetStackConfig,
-    RssSteerConfig, aws_credentials_to_s3_provider, build_tls13_client_config_webpki,
-    calibrate_clock_from_response_date,
-    cloud_auth_core::{
-        AwsAuthConfig, AwsCredentials, AwsCredentialsBackend, AwsCredentialsClient,
-        DEFAULT_IMDS_ENDPOINT,
-    },
-    refresh_crypto_features,
+    ConnTimeoutConfig, HttpServerConfig, MetalAwsTokenRefresher, MetalHttpClient,
+    MetalHttpClientConfig, MetalHttpRequest, MetalHttpWsServer, MetalNetStack, MetalNetWorkerSpec,
+    MetalUdpArpGuard, MetalUdpSocket, MetalWallClock, RssSteerConfig,
+    aws_credentials_to_s3_provider,
+    cloud_auth_core::{AwsAuthConfig, AwsCredentials, AwsCredentialsBackend, AwsCredentialsClient},
     s3_core::{ObjectStore, PutCondition, S3Client, S3CoreConfig},
-    seed_metal_rng,
     smoltcp::wire::{IpAddress, IpEndpoint, Ipv4Address},
 };
 pub use glommio_metal_runtime::glommio_metal_shardheap::shardheap::ShardAlloc;
 use glommio_metal_runtime::{
-    MetalReceiver, MetalSender, MetalTakeCell, ShardHeapHooks,
-    boot::{
-        MetalBootConfig, MetalEarlyBoot, ShardContext, acpi_power_info,
-        power_button_pressed, system_power_off,
-    },
-    device_irq_vector, metal_unbounded_channel, now, sleep, spawn_local, yield_now,
+    MetalReceiver, MetalSender, MetalTakeCell,
+    boot::{ShardContext, power_button_pressed},
+    metal_unbounded_channel, now, sleep, spawn_local, yield_now,
 };
+use http1_core::{HttpResponse, has_header_truthy};
 
 use crate::{
+    boot_platform::{
+        MetalPlatformBoot, acquire_dhcpv4_lease, build_core0_http_clients, fetch_imds_boot_meta,
+        finalize_power_off,
+    },
     rss::{
         AdminResponses, Core0Cmd, ForwardDone, ForwardJob, RssCoreStats, ShardMsg,
         SharedAdminCache, wait_net_or_channels,
@@ -779,98 +777,16 @@ async fn fetch_imds_boot_config(
     retries: u32,
     tag: &str,
 ) -> (ClusterBootConfig, bool) {
-    let timeout = Duration::from_millis(1_600);
-    let max_attempts = retries.max(1);
-    let mut tok = None;
-    for attempt in 0..max_attempts {
-        if let Some(wdt) = watchdog.as_mut() {
-            wdt.pet();
-        }
-        match http
-            .send(MetalHttpRequest {
-                method: String::from("PUT"),
-                url: format!("{DEFAULT_IMDS_ENDPOINT}/latest/api/token"),
-                headers: vec![(
-                    String::from("x-aws-ec2-metadata-token-ttl-seconds"),
-                    String::from("21600"),
-                )],
-                body: Vec::new(),
-                timeout,
-                max_response_bytes: 4096,
-            })
-            .await
-        {
-            Ok(resp) if (200..300).contains(&resp.status) => {
-                tok = Some(resp);
-                break;
-            }
-            Err(err) => {
-                let mut s = MetalSerial::new();
-                let _ = writeln!(s, "[{tag}] IMDSv2 attempt {attempt} err: {err}");
-                if attempt + 1 < max_attempts {
-                    sleep(Duration::from_millis(200)).await;
-                }
-            }
-            Ok(resp) => {
-                let mut s = MetalSerial::new();
-                let _ = writeln!(s, "[{tag}] IMDSv2 attempt {attempt} status={}", resp.status);
-                if attempt + 1 < max_attempts {
-                    sleep(Duration::from_millis(200)).await;
-                }
-            }
-        }
-    }
-
-    let Some(tok) = tok else {
+    let meta = fetch_imds_boot_meta(http, clock, watchdog, retries, true, tag).await;
+    if !meta.imds_ok {
         return (ClusterBootConfig::default(), false);
-    };
-    if let Some(calibrated) = calibrate_clock_from_response_date(clock, &tok.headers) {
-        let mut s = MetalSerial::new();
-        let _ = writeln!(
-            s,
-            "[{tag}] calibrated UTC clock from IMDSv2 Date header: unix={calibrated}"
-        );
     }
-    let token = String::from_utf8_lossy(&tok.body).trim().into();
-    let token_hdr = vec![(String::from("x-aws-ec2-metadata-token"), token)];
-
-    let mut cfg = match http
-        .send(MetalHttpRequest {
-            method: String::from("GET"),
-            url: format!("{DEFAULT_IMDS_ENDPOINT}/latest/user-data"),
-            headers: token_hdr.clone(),
-            body: Vec::new(),
-            timeout,
-            max_response_bytes: 64 * 1024,
-        })
-        .await
+    let mut cfg = ClusterBootConfig::parse_user_data(&meta.user_data);
+    if let Some(az) = meta.az
+        && cfg.az == "local"
     {
-        Ok(resp) if (200..300).contains(&resp.status) => {
-            let text = String::from_utf8_lossy(&resp.body);
-            ClusterBootConfig::parse_user_data(&text)
-        }
-        _ => ClusterBootConfig::default(),
-    };
-
-    if let Ok(az_resp) = http
-        .send(MetalHttpRequest {
-            method: String::from("GET"),
-            url: format!("{DEFAULT_IMDS_ENDPOINT}/latest/meta-data/placement/availability-zone"),
-            headers: token_hdr,
-            body: Vec::new(),
-            timeout,
-            max_response_bytes: 1024,
-        })
-        .await
-        && (200..300).contains(&az_resp.status)
-    {
-        let az_raw = String::from_utf8_lossy(&az_resp.body);
-        let az = az_raw.trim();
-        if !az.is_empty() && cfg.az == "local" {
-            cfg.az = String::from(az);
-        }
+        cfg.az = az;
     }
-
     (cfg, true)
 }
 
@@ -1129,13 +1045,18 @@ async fn forward_worker_task(
                         content_type: map_content_type(&resp.headers),
                         body: resp.body,
                     },
-                    Err(err) => ForwardDone {
-                        token,
-                        status: "502 Bad Gateway",
-                        content_type: "application/json",
-                        body: format!("{{\"error\":\"forward_failed\",\"detail\":\"{err}\"}}\n")
-                            .into_bytes(),
-                    },
+                    Err(err) => {
+                        let resp = HttpResponse::error_json(
+                            "502 Bad Gateway",
+                            &format!("forward_failed: {err}"),
+                        );
+                        ForwardDone {
+                            token,
+                            status: resp.status,
+                            content_type: resp.content_type,
+                            body: resp.body,
+                        }
+                    }
                 };
                 fwd_inflight.set(fwd_inflight.get().saturating_sub(1));
                 if let Some(tx) = reply_txs.get(reply_core) {
@@ -1144,18 +1065,6 @@ async fn forward_worker_task(
             }
         }
     }
-}
-
-#[inline]
-fn has_header_truthy(headers_raw: &str, name: &str) -> bool {
-    headers_raw.lines().any(|line| {
-        if let Some((k, v)) = line.split_once(':') {
-            k.trim().eq_ignore_ascii_case(name)
-                && matches!(v.trim(), "1" | "true" | "TRUE" | "yes")
-        } else {
-            false
-        }
-    })
 }
 
 #[inline]
@@ -1218,143 +1127,35 @@ pub unsafe fn run_uefi_app<A: MetalApp>(
     node_cfg: MetalNodeConfig,
 ) -> Status {
     let tag = node_cfg.log_tag;
-
-    // 1. Exit UEFI Boot Services, parse ACPI (MADT/SRAT/MCFG/FADT/DSDT), install `shardheap`.
-    // SAFETY: Valid UEFI firmware handoff on BSP at CPL 0 / EL1.
-    let early = unsafe {
-        MetalEarlyBoot::enter_uefi(
-            image_handle,
-            system_table,
-            ShardHeapHooks,
-            MetalBootConfig::default(),
-        )
-    };
-    let mut serial = MetalSerial::new();
-    let _ = writeln!(serial, "[{tag}] entered efi_main");
-    if let Some(pwr) = acpi_power_info() {
-        let _ = writeln!(
-            serial,
-            "[{tag}] ACPI power: pm1a_evt={:#x} pm1a_cnt={:#x} slp_typa={:?}",
-            pwr.pm1a_evt_blk, pwr.pm1a_cnt_blk, pwr.slp_typa
-        );
-    }
-
-    // 2. Enumerate PCIe devices (ACPI MCFG ECAM or x86_64 Type-1 I/O ports fallback).
-    let pci = if let Some(ecam_desc) = early.mcfg().and_then(|m| m.regions().first().copied()) {
-        // SAFETY: ACPI MCFG ECAM window is identity-mapped under UEFI.
-        PciBusAccess::Ecam(
-            unsafe { EcamRegion::new(ecam_desc, early.direct_map()) }.expect("map ECAM"),
-        )
-    } else {
-        #[cfg(target_arch = "x86_64")]
-        {
-            // SAFETY: CPL 0 on x86_64 with standard PCI Type-1 ports 0xCF8/0xCFC.
-            PciBusAccess::IoPort(unsafe { PciIoPortAccess::new(7) })
-        }
-        #[cfg(not(target_arch = "x86_64"))]
-        {
-            panic!("ACPI MCFG missing (required for PCIe ECAM on non-x86_64)");
-        }
-    };
-    let pci_devices = pci.enumerate_devices();
-    let pci_mmio = collect_pci_mmio_ranges(&pci_devices);
-
-    // 3. Activate hardened W^X page tables, calibrate TSC, and boot SMP AP cores.
-    let kernel = early.harden_and_boot_smp(&pci_mmio);
-    let online_cores = kernel.online_cores();
-    let aps_online = kernel.aps_online();
-    let _ = writeln!(
-        serial,
-        "[{tag}] W^X + SMP online: cores={online_cores}, ram={} MiB, pcie={}",
-        kernel.free_bytes() / (1024 * 1024),
-        pci_devices.len()
-    );
-
-    // 4. Policy-driven PCIe auto-probe (NIC RSS queues, per-core NVMe queues, RNG, watchdog).
-    let probe_cfg = ProbeConfig::default()
-        .with_initial_seed(kernel.boot_tsc())
-        .with_watchdog_heartbeat_secs(node_cfg.watchdog_secs);
-    let mut devices = kernel.with_frame_provider(|pages| {
-        // SAFETY: All PCIe BARs mapped UC MMIO by `harden_and_boot_smp`.
-        unsafe {
-            MetalDevices::probe_with_policy(
-                &pci,
-                &pci_devices,
-                kernel.direct_map(),
-                pages,
-                probe_cfg,
-                node_cfg.io_policy,
-                kernel.apic_ids(),
-                device_irq_vector,
-            )
-        }
-    });
-
-    install_nvme_crash_hook(devices.crash_sink.take());
-    #[cfg(feature = "qemu-exit")]
-    glommio_metal_runtime::set_exception_exit_hook(qemu_exception_exit);
-
-    let mut watchdog = devices.watchdog.take();
-    if let Some(ref mut wdt) = watchdog {
-        wdt.pet();
-    }
-
-    let nic = devices
-        .nic
-        .expect("no supported NIC (AWS ENA or virtio-net) found on PCIe bus");
-    let nic_driver = String::from(nic.driver_name());
-    let mac = nic.mac_address();
-    let io_mode = devices.topology.mode.as_str();
-    let net_q_count = devices.topology.net_queue_count;
-    let nvme_q_count = 1 + devices.extra_nvme_queues.len();
-    let _ = writeln!(
-        serial,
-        "[{tag}] I/O topology: mode={io_mode} net_q={net_q_count} nvme_q={nvme_q_count} cores={online_cores} nic={nic_driver} mac={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} msix={} rss={}",
-        mac[0],
-        mac[1],
-        mac[2],
-        mac[3],
-        mac[4],
-        mac[5],
-        nic.msix_enabled(),
-        devices.ena_rss_configured
-    );
-
-    // Hardware crypto probe + CSPRNG seeding.
-    let crypto_caps = refresh_crypto_features();
-    let mut seed_buf = [0u8; 24];
-    seed_buf[0..8].copy_from_slice(&devices.rng_entropy.to_le_bytes());
-    seed_buf[8..16].copy_from_slice(&kernel.boot_tsc().to_le_bytes());
-    seed_buf[16..22].copy_from_slice(&mac);
-    seed_metal_rng(&seed_buf);
-    let _ = writeln!(serial, "[{tag}] crypto_caps={crypto_caps}");
-
-    // Configure multi-queue RSS pool with Layer 3 cross-core steering for Core 0's
-    // DHCPv4, outbound client replies (IMDSv2/S3/VPC forward), and SWIM/Raft UDP.
-    let primary_irq_slot = devices.topology.net_irq_slots.first().copied().unwrap_or(0);
     let steer_cfg = RssSteerConfig::default_client_steering().with_extra_udp_ports([
         glommio_metal_cluster_core::DEFAULT_SWIM_PORT,
         glommio_metal_cluster_core::DEFAULT_RAFT_PORT,
         0,
         0,
     ]);
-    let pool = MetalNetPool::from_devices(
-        nic,
-        devices.extra_nics,
-        &devices.topology,
-        NetStackConfig::new(devices.rng_entropy, primary_irq_slot)
-            .with_fallback_ipv4(None)
-            .with_rss_steer(Some(steer_cfg)),
-    );
-    let local_shards = pool.queue_count().min(online_cores);
+    // SAFETY: Valid UEFI firmware handoff on BSP at CPL 0 / EL1.
+    let platform = unsafe {
+        MetalPlatformBoot::boot_uefi(image_handle, system_table, node_cfg, steer_cfg, "")
+    };
+    let kernel = platform.kernel;
+    let pci = platform.pci;
+    let mut watchdog = platform.watchdog;
+    let pool = platform.pool;
+    let nic_driver = platform.nic_driver;
+    let io_mode = platform.io_mode;
+    let online_cores = platform.online_cores;
+    let aps_online = platform.aps_online;
+    let local_shards = platform.local_shards;
+    let arch_label = platform.arch_label;
     let rss_workers_count = local_shards.saturating_sub(1);
+    let mut serial = MetalSerial::new();
 
     // Materialize dedicated per-core NVMe block queues for AP RSS shards (`1..local_shards`).
     let mut ap_wal_devs: Vec<MetalTakeCell<MetalBlockDevice>> = Vec::new();
-    if rss_workers_count > 0 && devices.block.is_some() && !devices.extra_nvme_queues.is_empty() {
-        let mut extra_qs = devices.extra_nvme_queues;
+    let mut extra_nvme_queues = platform.extra_nvme_queues;
+    if rss_workers_count > 0 && platform.block.is_some() && !extra_nvme_queues.is_empty() {
         kernel.with_frame_provider(|pages| {
-            for (idx, q) in extra_qs.drain(..).take(rss_workers_count).enumerate() {
+            for (idx, q) in extra_nvme_queues.drain(..).take(rss_workers_count).enumerate() {
                 let lbl = format!("PCIe NVMe (AP-RSS-{})", idx + 1);
                 if let Some(dev) =
                     MetalBlockDevice::from_nvme_queue(q, pages, DEFAULT_NVME_DMA_PAGES, lbl)
@@ -1364,14 +1165,14 @@ pub unsafe fn run_uefi_app<A: MetalApp>(
             }
         });
     }
-    let total_wal_slices = if devices.block.is_some() {
+    let total_wal_slices = if platform.block.is_some() {
         1 + ap_wal_devs.len()
     } else {
         1
     };
 
     // Recover prior crash record (if any) + Core 0's Raft & disjoint tablet NVMe WAL slice.
-    let mut block_dev = devices.block;
+    let mut block_dev = platform.block;
     if let Some(rec) = block_dev.as_mut().and_then(read_crash_sector) {
         let _ = writeln!(
             serial,
@@ -1445,12 +1246,6 @@ pub unsafe fn run_uefi_app<A: MetalApp>(
         shutdown_requested: AtomicBool::new(false),
     });
 
-    let arch_label = if cfg!(target_arch = "aarch64") {
-        "aarch64"
-    } else {
-        "x86_64"
-    };
-
     let acpi_powered_off = kernel.run_bsp_and_aps(
         Arc::clone(&shared),
         ap_entry_main::<A>,
@@ -1459,34 +1254,13 @@ pub unsafe fn run_uefi_app<A: MetalApp>(
 
             // Phase 1: Acquire authoritative DHCPv4 lease (AP RSS workers are already
             // polling secondary queues and steering any DHCPv4 replies to Core 0).
-            let local_ip = loop {
-                let (ip_opt, change) = {
-                    let mut st = net.borrow_mut();
-                    let polled = st.poll_ingress();
-                    let _ = st.flush_egress();
-                    (st.leased_ip().map(|c| c.address()), polled.ip_change)
-                };
-                if let Some(ref mut wdt) = watchdog {
-                    wdt.pet();
-                }
-                if let Some(IpChange::DhcpConfigured { cidr, router }) = change {
-                    let mut s = MetalSerial::new();
-                    let _ = writeln!(s, "[{tag}] DHCPv4 lease: {cidr} gw={router:?}");
-                }
-                if let Some(ip) = ip_opt {
-                    break Ipv4Addr::from(ip.octets());
-                }
-                sleep(Duration::from_millis(5)).await;
-            };
+            let local_ip = acquire_dhcpv4_lease(&net, &mut watchdog, tag).await;
 
             // Phase 2: Calibrated wall clock + WebPKI TLS 1.3 outbound HTTP client
             // (and a plaintext peer-forwarding client sharing the same Core 0 stack).
-            let clock = MetalWallClock::from_unix_now_secs(FALLBACK_UNIX_SECS);
-            let mut http_cfg = MetalHttpClientConfig::new();
-            if let Ok(tls_cfg) = build_tls13_client_config_webpki(Arc::new(clock.clone())) {
-                http_cfg = http_cfg.with_tls_config(tls_cfg);
-            }
-            let http_client = MetalHttpClient::new(Rc::clone(&net), http_cfg);
+            let clients = build_core0_http_clients(&net);
+            let clock = clients.clock;
+            let http_client = clients.http_client;
             let fwd_http_client =
                 MetalHttpClient::new(Rc::clone(&net), MetalHttpClientConfig::new());
 
@@ -2256,26 +2030,8 @@ pub unsafe fn run_uefi_app<A: MetalApp>(
         },
     );
 
-    if acpi_powered_off {
-        let mut s = MetalSerial::new();
-        let _ = writeln!(s, "[{tag}] clean ACPI/PSCI shutdown complete -> power off");
-        // SAFETY: All APs parked, watchdog disarmed, and NVMe WAL flushed.
-        unsafe { system_power_off() }
-    }
-
-    #[cfg(feature = "qemu-exit")]
-    {
-        let mut s = MetalSerial::new();
-        let _ = writeln!(s, "[{tag}] clean shutdown complete");
-        // SAFETY: CPL 0 QEMU `isa-debug-exit`.
-        unsafe { glommio_metal_runtime::boot::qemu_exit(0x10) }
-    }
-
-    #[cfg(not(feature = "qemu-exit"))]
-    {
-        // SAFETY: Clean shutdown on bare metal after ExitBootServices.
-        unsafe { system_power_off() }
-    }
+    // SAFETY: All APs parked, watchdog disarmed, and NVMe WAL flushed.
+    unsafe { finalize_power_off(acpi_powered_off, tag) }
 }
 
 #[allow(clippy::too_many_arguments)]

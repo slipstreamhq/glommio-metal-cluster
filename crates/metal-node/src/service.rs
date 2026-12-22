@@ -1,10 +1,13 @@
-//! Standalone bare-metal async HTTP service host (`MetalAsyncService`,
+//! Standalone bare-metal async HTTP service host ([`MetalAsyncService`],
 //! [`run_uefi_service`], and [`crate::metal_service_main!`]).
 //!
-//! Provides full UEFI bootstrap, W^X SMP, multi-queue hardware RSS scaling
-//! (`IoTopologyPolicy::Auto`), DHCPv4, EC2 IMDSv2 `user_data`, outbound
-//! `MetalDnsResolver` / `MetalTcpStream` / `MetalTlsClientStream` /
-//! `MetalHttpClient` / optional `S3Client`, and fast ACPI S5 / PSCI graceful
+//! Shares [`crate::boot_platform::MetalPlatformBoot`] with [`crate::run_uefi_app`],
+//! providing full UEFI bootstrap, W^X SMP, multi-queue hardware RSS scaling
+//! (`IoTopologyPolicy::Auto` with per-core ephemeral port partitioning),
+//! DHCPv4, EC2 IMDSv2 `user_data`, concurrent `spawn_local` request handling
+//! with bounded concurrency, cancel-safe MSI-X + cross-core channel IRQ idle
+//! parking (`wait_net_or_channels`), optional `:9644/_glommio/{cluster,metrics,health}`
+//! `glommio-cluster-inspect` admin inspection, and fast ACPI S5 / PSCI graceful
 //! shutdown with **zero** forced Raft, SWIM, tablet, or actor-framework
 //! coupling.
 
@@ -18,35 +21,39 @@ use core::{
     time::Duration,
 };
 
-use glommio_metal_cluster_core::ClusterBootConfig;
-#[cfg(target_arch = "x86_64")]
-use glommio_metal_drivers::PciIoPortAccess;
-use glommio_metal_drivers::{
-    EcamRegion, MetalDevices, PciBusAccess, ProbeConfig, collect_pci_mmio_ranges,
-    install_nvme_crash_hook,
+use glommio_cluster_inspect::{
+    ActorInspectState, AdminConfig, AdminMode, AdminRoute, CLUSTER_INSPECT_SCHEMA_VERSION,
+    ClusterInspectSnapshot, PROMETHEUS_CONTENT_TYPE, RaftInspectState, SwimMemberInspect,
+    format_prometheus_metrics,
 };
+use glommio_metal_cluster_core::ClusterBootConfig;
 use glommio_metal_hal::uefi_abi::{Handle, Status, SystemTable};
 use glommio_metal_net::{
-    ConnTimeoutConfig, HttpDeferredToken, HttpServerConfig, IpChange, MetalAwsTokenRefresher,
-    MetalDnsResolver, MetalHttpClient, MetalHttpClientConfig, MetalHttpRequest, MetalHttpWsServer,
-    MetalNetPool, MetalNetStack, MetalNetWorkerSpec, MetalWallClock, NetStackConfig,
-    RssSteerConfig, build_tls13_client_config_webpki, calibrate_clock_from_response_date,
-    cloud_auth_core::DEFAULT_IMDS_ENDPOINT,
-    refresh_crypto_features,
+    ConnTimeoutConfig, HttpDeferredToken, HttpServerConfig, MetalAwsTokenRefresher,
+    MetalDnsResolver, MetalHttpClient, MetalHttpWsServer, MetalNetStack, MetalNetWorkerSpec,
+    MetalWallClock, RssSteerConfig,
     rustls::ClientConfig,
     s3_core::S3Client,
-    seed_metal_rng,
 };
 use glommio_metal_runtime::{
-    MetalReceiver, MetalSender, MetalTakeCell, ShardHeapHooks,
-    boot::{
-        MetalBootConfig, MetalEarlyBoot, MetalSerial, ShardContext, acpi_power_info,
-        power_button_pressed, system_power_off,
+    MetalReceiver, MetalSender, MetalTakeCell,
+    boot::{MetalSerial, ShardContext, power_button_pressed},
+    glommio_core::sync::Semaphore,
+    metal_unbounded_channel, now, sleep, spawn_local, yield_now,
+};
+pub use http1_core::{HttpResponse as ServiceResponse, OwnedHttpRequest as OwnedServiceRequest};
+
+use crate::{
+    MetalNodeConfig, build_s3_client,
+    boot_platform::{
+        MetalPlatformBoot, acquire_dhcpv4_lease, build_core0_http_clients, fetch_imds_boot_meta,
+        finalize_power_off,
     },
-    device_irq_vector, metal_unbounded_channel, now, sleep, spawn_local, yield_now,
+    rss::{AdminResponses, SharedAdminCache, wait_net_or_channels},
 };
 
-use crate::{FALLBACK_UNIX_SECS, MetalNodeConfig, build_s3_client};
+/// Maximum concurrent in-flight [`MetalAsyncService::handle`] tasks spawned on Core 0.
+const MAX_CONCURRENT_SERVICE_REQUESTS: u64 = 32;
 
 /// Bare-metal S3 client type available in [`ServiceBootContext`].
 pub type MetalS3Client = S3Client<
@@ -55,36 +62,13 @@ pub type MetalS3Client = S3Client<
     MetalAwsTokenRefresher<MetalHttpClient, MetalWallClock>,
 >;
 
-/// Owned inbound HTTP request delivered to [`MetalAsyncService::handle`].
-#[derive(Clone, Debug)]
-pub struct OwnedServiceRequest {
-    /// HTTP verb (`"GET"`, `"POST"`, `"PUT"`, `"DELETE"`, ...).
-    pub method: String,
-    /// Request path without query string.
-    pub path: String,
-    /// Raw request path including query string.
-    pub raw_path: String,
-    /// Request payload bytes.
-    pub body: Vec<u8>,
-}
-
-/// HTTP response returned by [`MetalAsyncService::handle`].
-#[derive(Clone, Debug)]
-pub struct ServiceResponse {
-    /// HTTP status line suffix (for example `"200 OK"`, `"201 Created"`).
-    pub status: &'static str,
-    /// MIME content type.
-    pub content_type: &'static str,
-    /// Response body bytes.
-    pub body: Vec<u8>,
-}
-
 /// Resources provided to [`MetalAsyncService::init`] once DHCPv4 and IMDSv2
 /// boot configuration have completed on Core 0.
 pub struct ServiceBootContext {
     /// Core 0's RSS-steered `smoltcp` network stack (handles outbound TCP/UDP/DNS/TLS).
     pub net: Rc<RefCell<MetalNetStack<'static>>>,
-    /// Core-local DNS A-record resolver and ephemeral port allocator (`49_152..=65_535`).
+    /// Core-local DNS A-record resolver and ephemeral port allocator (automatically
+    /// partitioned to Core 0's disjoint RSS ephemeral port range).
     pub dns: MetalDnsResolver,
     /// Reusable outbound HTTP/1.1 + WebPKI TLS 1.3 client.
     pub http_client: MetalHttpClient,
@@ -128,22 +112,34 @@ impl ServiceBootContext {
 
 /// Composable standalone bare-metal async HTTP service trait.
 ///
-/// Services implementing this trait receive full async `.await` support inside
-/// [`Self::init`] and [`Self::handle`] (for PostgreSQL queries, S3 object store
-/// I/O, outbound HTTP, or opt-in `actor-core` local shard regions) while
-/// scaling inbound HTTP across all hardware RSS NIC queues with zero forced
-/// Raft, SWIM, or actor dependencies.
+/// Services implementing this trait receive full concurrent `spawn_local` async
+/// `.await` support inside [`Self::handle`] (for PostgreSQL queries, parallel
+/// S3 object store I/O, outbound HTTP, or opt-in `actor-core` local shard
+/// regions) while scaling inbound HTTP across all hardware RSS NIC queues and
+/// exposing optional `:9644/_glommio/*` observability with zero forced Raft,
+/// SWIM, or actor dependencies.
 pub trait MetalAsyncService: Sized + 'static {
+    /// Short service label reported in `:9644/_glommio/{cluster,health}`.
+    fn service_name(&self) -> &'static str {
+        "glommio-metal-service"
+    }
+
     /// Initializes service state (for example opening a PostgreSQL connection
     /// or building an `S3StateStore`) after DHCPv4 and IMDSv2 complete.
     fn init(ctx: ServiceBootContext) -> impl Future<Output = Result<Self, String>>;
 
-    /// Handles a single inbound HTTP request asynchronously.
-    fn handle(&mut self, req: OwnedServiceRequest) -> impl Future<Output = ServiceResponse>;
+    /// Handles an inbound HTTP request asynchronously and concurrently.
+    fn handle(&self, req: OwnedServiceRequest) -> impl Future<Output = ServiceResponse>;
+
+    /// Optional actor-system telemetry exported on `:9644/_glommio/{cluster,metrics}`.
+    fn actor_inspect(&self) -> Option<ActorInspectState> {
+        None
+    }
 
     /// Optional graceful shutdown hook invoked on ACPI powerdown / `/shutdown`
-    /// while outbound networking and AP RSS steering are still active.
-    fn on_shutdown(&mut self) -> impl Future<Output = ()> {
+    /// after all in-flight [`Self::handle`] tasks drain and while outbound
+    /// networking and AP RSS steering are still active.
+    fn on_shutdown(&self) -> impl Future<Output = ()> {
         async {}
     }
 }
@@ -182,7 +178,10 @@ macro_rules! metal_service_main {
 }
 
 enum ServiceApMsg {
-    Start { app_port: u16 },
+    Start {
+        app_port: u16,
+        admin: AdminConfig,
+    },
     Stop,
 }
 
@@ -195,21 +194,48 @@ enum ServiceWork {
     Stop,
 }
 
+struct ServiceApRequest {
+    reply_core: usize,
+    token: HttpDeferredToken,
+    req: OwnedServiceRequest,
+}
+
 struct ServiceDone {
     token: HttpDeferredToken,
     resp: ServiceResponse,
 }
 
 struct ServiceShared {
-    log_tag: &'static str,
     ap_net_workers: Vec<MetalTakeCell<MetalNetWorkerSpec>>,
     ap_ctrl_rxs: Vec<MetalTakeCell<MetalReceiver<ServiceApMsg>>>,
     ap_done_rxs: Vec<MetalTakeCell<MetalReceiver<ServiceDone>>>,
     ap_idle_stop_rxs: Vec<MetalTakeCell<MetalReceiver<()>>>,
-    work_tx: MetalSender<ServiceWork>,
-    inflight: AtomicU64,
+    ap_req_tx: MetalSender<ServiceApRequest>,
+    admin_cache: SharedAdminCache,
     shutdown_requested: AtomicBool,
     ap_requests: Vec<AtomicU64>,
+    ap_rx_packets: Vec<AtomicU64>,
+    ap_tx_packets: Vec<AtomicU64>,
+    ap_tx_drops: Vec<AtomicU64>,
+}
+
+fn respond_service_admin(
+    route: AdminRoute,
+    cached: &AdminResponses,
+    responder: &mut glommio_metal_net::HttpResponder<'_>,
+    keep_alive: bool,
+) {
+    match route {
+        AdminRoute::Cluster => {
+            responder.respond("200 OK", "application/json", &cached.cluster_json, keep_alive);
+        }
+        AdminRoute::Metrics => {
+            responder.respond("200 OK", PROMETHEUS_CONTENT_TYPE, &cached.metrics_text, keep_alive);
+        }
+        AdminRoute::Health => {
+            responder.respond("200 OK", "application/json", &cached.health_json, keep_alive);
+        }
+    }
 }
 
 async fn ap_service_main(ctx: ShardContext, shared: Arc<ServiceShared>) {
@@ -226,26 +252,37 @@ async fn ap_service_main(ctx: ShardContext, shared: Arc<ServiceShared>) {
     let mut ctrl_rx = shared.ap_ctrl_rxs[ap_slot].take().expect("ap ctrl_rx");
     let mut done_rx = shared.ap_done_rxs[ap_slot].take().expect("ap done_rx");
     let mut stack = net_spec.into_stack();
+    let mut staged_ctrl: Option<ServiceApMsg> = None;
+    let mut staged_done: Option<ServiceDone> = None;
 
     // Phase A: Poll this core's hardware RSS queue immediately during Core 0's
-    // DHCPv4 / IMDSv2 / DB init so outbound replies steered to Core 0 never stall.
-    let app_port = loop {
+    // DHCPv4 / IMDSv2 / DB init so outbound replies steered across queues never stall.
+    let (app_port, admin_cfg) = loop {
         let rx_before = stack.rx_packets();
         let polled = stack.poll_ingress();
         let (_flush_ms, flush_changed) = stack.flush_egress();
         let rx_delta = stack.rx_packets().saturating_sub(rx_before);
-        match ctrl_rx.try_recv() {
-            Ok(ServiceApMsg::Start { app_port }) => break app_port,
-            Ok(ServiceApMsg::Stop) => return,
-            Err(_) => {}
+        match staged_ctrl.take().or_else(|| ctrl_rx.try_recv().ok()) {
+            Some(ServiceApMsg::Start { app_port, admin }) => break (app_port, admin),
+            Some(ServiceApMsg::Stop) => return,
+            None => {}
         }
         if shared.shutdown_requested.load(Ordering::Acquire) {
             return;
         }
-        if rx_delta > 0 || polled.socket_changed || flush_changed {
+        if rx_delta > 0 || polled.socket_changed || flush_changed || stack.has_rx_pending() {
             yield_now().await;
         } else {
-            sleep(Duration::from_millis(1)).await;
+            wait_net_or_channels::<ServiceApMsg, ServiceDone, ()>(
+                &mut stack,
+                Duration::from_millis(20),
+                &mut ctrl_rx,
+                &mut staged_ctrl,
+                &mut done_rx,
+                &mut staged_done,
+                None,
+            )
+            .await;
         }
     };
 
@@ -270,16 +307,34 @@ async fn ap_service_main(ctx: ShardContext, shared: Arc<ServiceShared>) {
             ..HttpServerConfig::default()
         },
     );
+    let mut admin_server = match admin_cfg.mode {
+        AdminMode::DedicatedPort { port } => Some(MetalHttpWsServer::new(
+            stack.sockets_mut(),
+            None,
+            HttpServerConfig {
+                http_port: port,
+                tls_port: 0,
+                http_slots: 8,
+                tls_slots: 0,
+                tcp_rx_buf_bytes: 16_384,
+                tcp_tx_buf_bytes: 65_536,
+                max_req_bytes: 8_192,
+                timeouts,
+                ..HttpServerConfig::default()
+            },
+        )),
+        AdminMode::SharedPort | AdminMode::Disabled => None,
+    };
 
     loop {
-        if let Ok(ServiceApMsg::Stop) = ctrl_rx.try_recv() {
+        if let Some(ServiceApMsg::Stop) = staged_ctrl.take().or_else(|| ctrl_rx.try_recv().ok()) {
             break;
         }
         let rx_before = stack.rx_packets();
         let polled = stack.poll_ingress();
         let rx_delta = stack.rx_packets().saturating_sub(rx_before);
         let mut had_done = false;
-        while let Ok(done) = done_rx.try_recv() {
+        while let Some(done) = staged_done.take().or_else(|| done_rx.try_recv().ok()) {
             had_done = true;
             server.complete_deferred(
                 done.token,
@@ -306,12 +361,18 @@ async fn ap_service_main(ctx: ShardContext, shared: Arc<ServiceShared>) {
                     );
                     return;
                 }
+                if matches!(admin_cfg.mode, AdminMode::SharedPort)
+                    && let Some(route) = admin_cfg.match_route(req.path)
+                {
+                    let cached = shared.admin_cache.load();
+                    respond_service_admin(route, &cached, responder, req.keep_alive);
+                    return;
+                }
                 if let Some(counter) = shared.ap_requests.get(shard_id) {
                     counter.fetch_add(1, Ordering::Relaxed);
                 }
                 let token = responder.defer(req.keep_alive);
-                shared.inflight.fetch_add(1, Ordering::AcqRel);
-                let _ = shared.work_tx.try_send(ServiceWork::Request {
+                let _ = shared.ap_req_tx.try_send(ServiceApRequest {
                     reply_core: shard_id,
                     token,
                     req: OwnedServiceRequest {
@@ -324,91 +385,83 @@ async fn ap_service_main(ctx: ShardContext, shared: Arc<ServiceShared>) {
             },
             |_, _| {},
         );
+        let admin_outcome = if let Some(ref mut srv) = admin_server {
+            srv.poll(
+                stack.sockets_mut(),
+                now_ms,
+                rx_delta > 0,
+                |req, responder| {
+                    if let Some(route) = admin_cfg.match_route(req.path) {
+                        let cached = shared.admin_cache.load();
+                        respond_service_admin(route, &cached, responder, req.keep_alive);
+                    } else {
+                        responder.respond(
+                            "404 Not Found",
+                            "application/json",
+                            b"{\"error\":\"admin_route_not_found\"}",
+                            req.keep_alive,
+                        );
+                    }
+                },
+                |_, _| {},
+            )
+        } else {
+            Default::default()
+        };
+
         let (_flush_ms, flush_changed) = stack.flush_egress();
-        if rx_delta > 0 || polled.socket_changed || flush_changed || had_done || outcome.has_pending_work {
+        if let Some(c) = shared.ap_rx_packets.get(shard_id) {
+            c.store(stack.rx_packets(), Ordering::Relaxed);
+        }
+        if let Some(c) = shared.ap_tx_packets.get(shard_id) {
+            c.store(stack.tx_packets(), Ordering::Relaxed);
+        }
+        if let Some(c) = shared.ap_tx_drops.get(shard_id) {
+            c.store(stack.tx_drops(), Ordering::Relaxed);
+        }
+
+        let busy = stack.has_rx_pending()
+            || rx_delta > 0
+            || polled.socket_changed
+            || flush_changed
+            || had_done
+            || outcome.has_pending_work
+            || admin_outcome.has_pending_work
+            || !ctrl_rx.is_empty()
+            || !done_rx.is_empty();
+        if busy {
             yield_now().await;
         } else {
-            sleep(Duration::from_millis(1)).await;
+            wait_net_or_channels::<ServiceApMsg, ServiceDone, ()>(
+                &mut stack,
+                Duration::from_millis(20),
+                &mut ctrl_rx,
+                &mut staged_ctrl,
+                &mut done_rx,
+                &mut staged_done,
+                None,
+            )
+            .await;
         }
     }
-    let _ = shared.log_tag;
-}
-
-async fn fetch_imds_raw_user_data(
-    http: &MetalHttpClient,
-    clock: &MetalWallClock,
-    watchdog: &mut Option<glommio_metal_drivers::I6300esbWatchdog>,
-    retries: u32,
-    tag: &str,
-) -> (String, bool) {
-    let timeout = Duration::from_millis(1_600);
-    let max_attempts = retries.max(1);
-    let mut tok = None;
-    for attempt in 0..max_attempts {
-        if let Some(wdt) = watchdog.as_mut() {
-            wdt.pet();
-        }
-        match http
-            .send(MetalHttpRequest {
-                method: String::from("PUT"),
-                url: format!("{DEFAULT_IMDS_ENDPOINT}/latest/api/token"),
-                headers: vec![(
-                    String::from("x-aws-ec2-metadata-token-ttl-seconds"),
-                    String::from("21600"),
-                )],
-                body: Vec::new(),
-                timeout,
-                max_response_bytes: 4096,
-            })
-            .await
-        {
-            Ok(resp) if (200..300).contains(&resp.status) => {
-                tok = Some(resp);
-                break;
-            }
-            Err(_) | Ok(_) => {
-                if attempt + 1 < max_attempts {
-                    sleep(Duration::from_millis(200)).await;
-                }
-            }
-        }
-    }
-    let Some(tok) = tok else {
-        return (String::new(), false);
-    };
-    if let Some(calibrated) = calibrate_clock_from_response_date(clock, &tok.headers) {
-        let mut s = MetalSerial::new();
-        let _ = writeln!(s, "[{tag}] calibrated UTC clock from IMDSv2: unix={calibrated}");
-    }
-    let token = String::from_utf8_lossy(&tok.body).trim().into();
-    let user_data = match http
-        .send(MetalHttpRequest {
-            method: String::from("GET"),
-            url: format!("{DEFAULT_IMDS_ENDPOINT}/latest/user-data"),
-            headers: vec![(String::from("x-aws-ec2-metadata-token"), token)],
-            body: Vec::new(),
-            timeout,
-            max_response_bytes: 64 * 1024,
-        })
-        .await
-    {
-        Ok(resp) if (200..300).contains(&resp.status) => {
-            String::from_utf8_lossy(&resp.body).into_owned()
-        }
-        _ => String::new(),
-    };
-    (user_data, true)
 }
 
 async fn service_worker_task<S: MetalAsyncService>(
-    mut service: S,
+    service: Rc<S>,
     mut work_rx: MetalReceiver<ServiceWork>,
     reply_txs: Vec<MetalSender<ServiceDone>>,
-    shared: Arc<ServiceShared>,
+    inflight: Rc<Cell<usize>>,
+    completed_seq: Rc<Cell<u64>>,
 ) {
+    let concurrency = Rc::new(Semaphore::new(MAX_CONCURRENT_SERVICE_REQUESTS));
     while let Some(work) = work_rx.recv().await {
         match work {
             ServiceWork::Stop => {
+                // Wait for every spawned concurrent `handle` task to finish before
+                // invoking `on_shutdown` so no task touches torn-down DB/S3/actor state.
+                let _all_drained = concurrency
+                    .acquire_permit(MAX_CONCURRENT_SERVICE_REQUESTS)
+                    .await;
                 service.on_shutdown().await;
                 break;
             }
@@ -417,21 +470,160 @@ async fn service_worker_task<S: MetalAsyncService>(
                 token,
                 req,
             } => {
-                let resp = service.handle(req).await;
-                shared.inflight.fetch_sub(1, Ordering::AcqRel);
-                if let Some(tx) = reply_txs.get(reply_core) {
-                    let _ = tx.try_send(ServiceDone { token, resp });
-                }
+                let Ok(permit) = concurrency.acquire_static_permit(1).await else {
+                    inflight.set(inflight.get().saturating_sub(1));
+                    continue;
+                };
+                let svc = Rc::clone(&service);
+                let reply_tx = reply_txs.get(reply_core).cloned();
+                let inflight_ref = Rc::clone(&inflight);
+                let completed_ref = Rc::clone(&completed_seq);
+                spawn_local(async move {
+                    let _permit = permit;
+                    let resp = svc.handle(req).await;
+                    inflight_ref.set(inflight_ref.get().saturating_sub(1));
+                    completed_ref.set(completed_ref.get().wrapping_add(1));
+                    if let Some(tx) = reply_tx {
+                        let _ = tx.try_send(ServiceDone { token, resp });
+                    }
+                })
+                .detach();
             }
         }
     }
 }
 
-/// Boots the bare-metal UEFI kernel, probes hardware (`IoTopologyPolicy::Auto`),
-/// acquires DHCPv4 + IMDSv2 config, initializes `S`, scales inbound HTTP `:8080`
-/// across all hardware RSS NIC queues while routing outbound DB/S3/HTTP I/O
-/// through Core 0's RSS-steered network stack, and runs until graceful ACPI S5 /
-/// PSCI / `/shutdown` termination.
+#[allow(clippy::too_many_arguments)]
+fn build_service_admin_responses<S: MetalAsyncService>(
+    service: &S,
+    parsed_boot: &ClusterBootConfig,
+    arch_label: &str,
+    nic_driver: &str,
+    local_ip: Ipv4Addr,
+    app_port: u16,
+    uptime_ms: u64,
+    unix_secs: u64,
+    online_cores: usize,
+    net_rx: u64,
+    net_tx: u64,
+    net_drops: u64,
+    shared: &ServiceShared,
+) -> AdminResponses {
+    let mut total_rx = net_rx;
+    let mut total_tx = net_tx;
+    let mut total_drops = net_drops;
+    let mut total_reqs = 0u64;
+    for (idx, cnt) in shared.ap_requests.iter().enumerate() {
+        total_reqs = total_reqs.saturating_add(cnt.load(Ordering::Relaxed));
+        if idx > 0 {
+            if let Some(c) = shared.ap_rx_packets.get(idx) {
+                total_rx = total_rx.saturating_add(c.load(Ordering::Relaxed));
+            }
+            if let Some(c) = shared.ap_tx_packets.get(idx) {
+                total_tx = total_tx.saturating_add(c.load(Ordering::Relaxed));
+            }
+            if let Some(c) = shared.ap_tx_drops.get(idx) {
+                total_drops = total_drops.saturating_add(c.load(Ordering::Relaxed));
+            }
+        }
+    }
+    let admin_port = parsed_boot.admin.effective_port(app_port).unwrap_or(0);
+    let node_id = parsed_boot.resolve_node_id(local_ip);
+    let cores = online_cores.max(1) as u16;
+    let admin_base_url = if admin_port > 0 {
+        Some(format!("http://{local_ip}:{admin_port}"))
+    } else {
+        None
+    };
+    let snap = ClusterInspectSnapshot {
+        schema_version: CLUSTER_INSPECT_SCHEMA_VERSION,
+        cluster_name: parsed_boot.cluster_name.clone(),
+        runtime: String::from("glommio-metal"),
+        service_name: String::from(service.service_name()),
+        node_id,
+        node_epoch: 1,
+        arch: String::from(arch_label),
+        az: parsed_boot.az.clone(),
+        ipv4: format!("{local_ip}"),
+        app_port,
+        admin_port,
+        admin_prefix: parsed_boot.admin.prefix.clone(),
+        swim_port: 0,
+        raft_port: 0,
+        uptime_ms,
+        unix_secs,
+        cores,
+        nic_driver: String::from(nic_driver),
+        s3_bucket: parsed_boot.s3_bucket.clone(),
+        s3_endpoint: parsed_boot.s3_endpoint.clone(),
+        raft: RaftInspectState {
+            role: String::from("Standalone"),
+            voters: vec![node_id],
+            is_voter: true,
+            ..Default::default()
+        },
+        members: vec![SwimMemberInspect {
+            node_id,
+            node_epoch: 1,
+            swim_addr: format!("{local_ip}:0"),
+            admin_base_url,
+            status: String::from("Alive"),
+            incarnation: 0,
+            num_shards: cores,
+            phi: None,
+        }],
+        topology_epoch: 0,
+        num_tablets: 0,
+        tablets: Vec::new(),
+        nvme: Default::default(),
+        s3_ops: Vec::new(),
+        events: Vec::new(),
+        net_rx_packets: total_rx,
+        net_tx_packets: total_tx,
+        net_tx_drops: total_drops,
+        app_requests: total_reqs,
+        actors: service.actor_inspect(),
+    };
+    let cluster_json = serde_json::to_vec(&snap).unwrap_or_else(|_| b"{}".to_vec());
+    let metrics_text = format_prometheus_metrics(&snap).into_bytes();
+    let health_json =
+        serde_json::to_vec(&snap.health(true)).unwrap_or_else(|_| b"{\"ok\":true}".to_vec());
+    AdminResponses {
+        cluster_json,
+        metrics_text,
+        health_json,
+    }
+}
+
+/// Parks Core 0 via `wait_net_or_channels` strictly when `inflight == 0`
+/// (guaranteeing no Core-0 async request task can borrow `net` while parked).
+#[allow(clippy::await_holding_refcell_ref)]
+async fn wait_service_core0_idle(
+    net: &Rc<RefCell<MetalNetStack<'static>>>,
+    budget: Duration,
+    ap_req_rx: &mut MetalReceiver<ServiceApRequest>,
+    staged_ap_req: &mut Option<ServiceApRequest>,
+    done_rx: &mut MetalReceiver<ServiceDone>,
+    staged_done: &mut Option<ServiceDone>,
+) {
+    let mut st = net.borrow_mut();
+    wait_net_or_channels::<ServiceApRequest, ServiceDone, ()>(
+        &mut st,
+        budget,
+        ap_req_rx,
+        staged_ap_req,
+        done_rx,
+        staged_done,
+        None,
+    )
+    .await;
+}
+
+/// Boots the bare-metal UEFI kernel via [`MetalPlatformBoot`], acquires DHCPv4
+/// and IMDSv2 config, initializes `S`, scales inbound HTTP `:8080` across all
+/// hardware RSS NIC queues with concurrent `spawn_local` request execution,
+/// IRQ-parked idle waiting, and optional `:9644/_glommio/*` admin inspection,
+/// running until graceful ACPI S5 / PSCI / `/shutdown` termination.
 ///
 /// # Safety
 /// Must only be invoked once from `efi_main` with valid UEFI firmware pointers.
@@ -442,122 +634,32 @@ pub unsafe fn run_uefi_service<S: MetalAsyncService>(
 ) -> Status {
     let tag = node_cfg.log_tag;
 
-    // 1. Exit UEFI Boot Services, parse ACPI, install `shardheap`.
     // SAFETY: Valid UEFI firmware handoff on BSP at CPL 0 / EL1.
-    let early = unsafe {
-        MetalEarlyBoot::enter_uefi(
+    let platform = unsafe {
+        MetalPlatformBoot::boot_uefi(
             image_handle,
             system_table,
-            ShardHeapHooks,
-            MetalBootConfig::default(),
+            node_cfg,
+            RssSteerConfig::default_client_steering(),
+            " (standalone async service)",
         )
     };
-    let mut serial = MetalSerial::new();
-    let _ = writeln!(serial, "[{tag}] entered efi_main (standalone async service)");
-    if let Some(pwr) = acpi_power_info() {
-        let _ = writeln!(
-            serial,
-            "[{tag}] ACPI power: pm1a_evt={:#x} pm1a_cnt={:#x} slp_typa={:?}",
-            pwr.pm1a_evt_blk, pwr.pm1a_cnt_blk, pwr.slp_typa
-        );
-    }
-
-    // 2. Enumerate PCIe devices.
-    let pci = if let Some(ecam_desc) = early.mcfg().and_then(|m| m.regions().first().copied()) {
-        // SAFETY: ACPI MCFG ECAM window is identity-mapped under UEFI.
-        PciBusAccess::Ecam(
-            unsafe { EcamRegion::new(ecam_desc, early.direct_map()) }.expect("map ECAM"),
-        )
-    } else {
-        #[cfg(target_arch = "x86_64")]
-        {
-            // SAFETY: CPL 0 on x86_64 with standard PCI Type-1 ports.
-            PciBusAccess::IoPort(unsafe { PciIoPortAccess::new(7) })
-        }
-        #[cfg(not(target_arch = "x86_64"))]
-        {
-            panic!("ACPI MCFG missing (required for PCIe ECAM on non-x86_64)");
-        }
-    };
-    let pci_devices = pci.enumerate_devices();
-    let pci_mmio = collect_pci_mmio_ranges(&pci_devices);
-
-    // 3. Activate hardened W^X page tables, calibrate TSC, boot SMP AP cores.
-    let kernel = early.harden_and_boot_smp(&pci_mmio);
-    let online_cores = kernel.online_cores();
-    let aps_online = kernel.aps_online();
-    let _ = writeln!(
-        serial,
-        "[{tag}] W^X + SMP online: cores={online_cores}, ram={} MiB",
-        kernel.free_bytes() / (1024 * 1024),
-    );
-
-    // 4. Policy-driven PCIe auto-probe.
-    let probe_cfg = ProbeConfig::default()
-        .with_initial_seed(kernel.boot_tsc())
-        .with_watchdog_heartbeat_secs(node_cfg.watchdog_secs);
-    let mut devices = kernel.with_frame_provider(|pages| {
-        // SAFETY: All PCIe BARs mapped UC MMIO by `harden_and_boot_smp`.
-        unsafe {
-            MetalDevices::probe_with_policy(
-                &pci,
-                &pci_devices,
-                kernel.direct_map(),
-                pages,
-                probe_cfg,
-                node_cfg.io_policy,
-                kernel.apic_ids(),
-                device_irq_vector,
-            )
-        }
-    });
-
-    install_nvme_crash_hook(devices.crash_sink.take());
-    #[cfg(feature = "qemu-exit")]
-    glommio_metal_runtime::set_exception_exit_hook(crate::qemu_exception_exit);
-
-    let mut watchdog = devices.watchdog.take();
-    if let Some(ref mut wdt) = watchdog {
-        wdt.pet();
-    }
-
-    let nic = devices
-        .nic
-        .expect("no supported NIC (AWS ENA or virtio-net) found on PCIe bus");
-    let nic_driver = String::from(nic.driver_name());
-    let mac = nic.mac_address();
-    let io_mode = devices.topology.mode.as_str();
-    let net_q_count = devices.topology.net_queue_count;
-    let _ = writeln!(
-        serial,
-        "[{tag}] I/O topology: mode={io_mode} net_q={net_q_count} cores={online_cores} nic={nic_driver} mac={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
-        mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
-    );
-
-    // Hardware crypto probe + CSPRNG seeding.
-    let crypto_caps = refresh_crypto_features();
-    let mut seed_buf = [0u8; 24];
-    seed_buf[0..8].copy_from_slice(&devices.rng_entropy.to_le_bytes());
-    seed_buf[8..16].copy_from_slice(&kernel.boot_tsc().to_le_bytes());
-    seed_buf[16..22].copy_from_slice(&mac);
-    seed_metal_rng(&seed_buf);
-    let _ = writeln!(serial, "[{tag}] crypto_caps={crypto_caps}");
-
-    // 5. Multi-queue RSS pool with outbound client reply steering to Core 0.
-    let primary_irq_slot = devices.topology.net_irq_slots.first().copied().unwrap_or(0);
-    let pool = MetalNetPool::from_devices(
-        nic,
-        devices.extra_nics,
-        &devices.topology,
-        NetStackConfig::new(devices.rng_entropy, primary_irq_slot)
-            .with_fallback_ipv4(None)
-            .with_rss_steer(Some(RssSteerConfig::default_client_steering())),
-    );
-    let local_shards = pool.queue_count().min(online_cores);
+    let mut watchdog = platform.watchdog;
+    let pci = platform.pci;
+    let online_cores = platform.online_cores;
+    let aps_online = platform.aps_online;
+    let local_shards = platform.local_shards;
+    let nic_driver = platform.nic_driver;
+    let arch_label = platform.arch_label;
     let rss_workers_count = local_shards.saturating_sub(1);
-    let shared_rss_steer = pool.shared_rss_steer;
+    let shared_rss_steer = platform.pool.shared_rss_steer;
 
-    // 6. Wire cross-core channels for Core 0 + AP RSS workers.
+    // Wire cross-core channels for Core 0 + AP RSS workers.
+    // Note: AP cores send incoming requests to `ap_req_tx`, which Core 0's main
+    // loop drains and forwards to `work_tx` strictly after dropping `net.borrow_mut()`.
+    // This guarantees zero concurrent `RefCell` borrow hazards when Core 0 parks in
+    // `wait_service_core0_idle` while `inflight == 0`.
+    let (ap_req_tx, mut ap_req_rx) = metal_unbounded_channel::<ServiceApRequest>();
     let (work_tx, work_rx) = metal_unbounded_channel::<ServiceWork>();
     let (core0_done_tx, mut core0_done_rx) = metal_unbounded_channel::<ServiceDone>();
 
@@ -584,76 +686,70 @@ pub unsafe fn run_uefi_service<S: MetalAsyncService>(
         ap_idle_stop_rxs.push(MetalTakeCell::new(rx));
     }
 
-    let ap_net_workers: Vec<MetalTakeCell<MetalNetWorkerSpec>> = pool
+    let ap_net_workers: Vec<MetalTakeCell<MetalNetWorkerSpec>> = platform
+        .pool
         .workers
         .into_iter()
         .take(rss_workers_count)
         .map(MetalTakeCell::new)
         .collect();
     let ap_requests: Vec<AtomicU64> = (0..local_shards).map(|_| AtomicU64::new(0)).collect();
+    let ap_rx_packets: Vec<AtomicU64> = (0..local_shards).map(|_| AtomicU64::new(0)).collect();
+    let ap_tx_packets: Vec<AtomicU64> = (0..local_shards).map(|_| AtomicU64::new(0)).collect();
+    let ap_tx_drops: Vec<AtomicU64> = (0..local_shards).map(|_| AtomicU64::new(0)).collect();
 
     let shared = Arc::new(ServiceShared {
-        log_tag: tag,
         ap_net_workers,
         ap_ctrl_rxs,
         ap_done_rxs,
         ap_idle_stop_rxs,
-        work_tx: work_tx.clone(),
-        inflight: AtomicU64::new(0),
+        ap_req_tx,
+        admin_cache: SharedAdminCache::new(),
         shutdown_requested: AtomicBool::new(false),
         ap_requests,
+        ap_rx_packets,
+        ap_tx_packets,
+        ap_tx_drops,
     });
 
-    let acpi_powered_off = kernel.run_bsp_and_aps(
+    let primary_net = platform.pool.primary;
+    let acpi_powered_off = platform.kernel.run_bsp_and_aps(
         Arc::clone(&shared),
         ap_service_main,
         move |_ctx, bsp_shared| async move {
-            let net: Rc<RefCell<MetalNetStack<'static>>> = Rc::new(RefCell::new(pool.primary));
+            let net: Rc<RefCell<MetalNetStack<'static>>> = Rc::new(RefCell::new(primary_net));
 
             // Phase 1: Acquire DHCPv4 lease.
-            let local_ip = loop {
-                let (ip_opt, change) = {
-                    let mut st = net.borrow_mut();
-                    let polled = st.poll_ingress();
-                    let _ = st.flush_egress();
-                    (st.leased_ip().map(|c| c.address()), polled.ip_change)
-                };
-                if let Some(ref mut wdt) = watchdog {
-                    wdt.pet();
-                }
-                if let Some(IpChange::DhcpConfigured { cidr, router }) = change {
-                    let mut s = MetalSerial::new();
-                    let _ = writeln!(s, "[{tag}] DHCPv4 lease: {cidr} gw={router:?}");
-                }
-                if let Some(ip) = ip_opt {
-                    break Ipv4Addr::from(ip.octets());
-                }
-                sleep(Duration::from_millis(5)).await;
-            };
+            let local_ip = acquire_dhcpv4_lease(&net, &mut watchdog, tag).await;
 
             // Phase 2: Wall clock + WebPKI TLS 1.3 + HTTP client + DNS resolver.
-            let clock = MetalWallClock::from_unix_now_secs(FALLBACK_UNIX_SECS);
-            let tls_config = build_tls13_client_config_webpki(Arc::new(clock.clone())).ok();
-            let mut http_cfg = MetalHttpClientConfig::new();
-            if let Some(ref tls) = tls_config {
-                http_cfg = http_cfg.with_tls_config(Arc::clone(tls));
-            }
-            let http_client = MetalHttpClient::new(Rc::clone(&net), http_cfg);
-            let dns = MetalDnsResolver::new(Rc::clone(&net), None);
+            let clients = build_core0_http_clients(&net);
 
             // Phase 3: Fetch IMDSv2 user-data and optional S3 client.
-            let (user_data, imds_ok) = fetch_imds_raw_user_data(
-                &http_client,
-                &clock,
+            let imds = fetch_imds_boot_meta(
+                &clients.http_client,
+                &clients.clock,
                 &mut watchdog,
                 node_cfg.imds_retries,
+                true,
                 tag,
             )
             .await;
-            let parsed_boot = ClusterBootConfig::parse_user_data(&user_data);
+            let mut parsed_boot = ClusterBootConfig::parse_user_data(&imds.user_data);
+            if let Some(az) = imds.az
+                && parsed_boot.az == "local"
+            {
+                parsed_boot.az = az;
+            }
             let app_port = parsed_boot.app_port;
             let s3_client = if parsed_boot.s3_enabled() {
-                build_s3_client(&parsed_boot, http_client.clone(), clock.clone(), tag).await
+                build_s3_client(
+                    &parsed_boot,
+                    clients.http_client.clone(),
+                    clients.clock.clone(),
+                    tag,
+                )
+                .await
             } else {
                 None
             };
@@ -662,7 +758,9 @@ pub unsafe fn run_uefi_service<S: MetalAsyncService>(
                 let mut s = MetalSerial::new();
                 let _ = writeln!(
                     s,
-                    "[{tag}] IMDSv2={imds_ok} ip={local_ip} port={app_port} s3={}",
+                    "[{tag}] IMDSv2={} ip={local_ip} port={app_port} admin={:?} s3={}",
+                    imds.imds_ok,
+                    parsed_boot.admin,
                     s3_client.is_some()
                 );
             }
@@ -670,32 +768,56 @@ pub unsafe fn run_uefi_service<S: MetalAsyncService>(
             // Phase 4: Initialize application service `S`.
             let boot_ctx = ServiceBootContext {
                 net: Rc::clone(&net),
-                dns,
-                http_client,
-                tls_config,
-                clock,
+                dns: clients.dns,
+                http_client: clients.http_client,
+                tls_config: clients.tls_config,
+                clock: clients.clock.clone(),
                 local_ip,
-                user_data,
+                user_data: imds.user_data,
                 s3_client,
                 online_cores,
                 local_shards,
                 nic_driver: nic_driver.clone(),
             };
             let service = match S::init(boot_ctx).await {
-                Ok(svc) => svc,
+                Ok(svc) => Rc::new(svc),
                 Err(err) => panic!("[{tag}] MetalAsyncService::init failed: {err}"),
             };
 
-            // Phase 5: Spawn Core 0 async service worker & start AP RSS HTTP servers.
+            // Publish initial AdminCache snapshot for AP RSS cores before starting them.
+            let init_admin = build_service_admin_responses(
+                service.as_ref(),
+                &parsed_boot,
+                arch_label,
+                &nic_driver,
+                local_ip,
+                app_port,
+                now().as_nanos() / 1_000_000,
+                clients.clock.unix_now_secs(),
+                online_cores,
+                0,
+                0,
+                0,
+                &bsp_shared,
+            );
+            bsp_shared.admin_cache.store(Arc::new(init_admin));
+
+            // Phase 5: Spawn Core 0 concurrent service dispatcher & start AP RSS HTTP servers.
+            let inflight = Rc::new(Cell::new(0usize));
+            let completed_seq = Rc::new(Cell::new(0u64));
             let worker = spawn_local(service_worker_task(
-                service,
+                Rc::clone(&service),
                 work_rx,
                 reply_txs,
-                Arc::clone(&bsp_shared),
+                Rc::clone(&inflight),
+                Rc::clone(&completed_seq),
             ));
 
             for tx in &ap_ctrl_txs {
-                let _ = tx.try_send(ServiceApMsg::Start { app_port });
+                let _ = tx.try_send(ServiceApMsg::Start {
+                    app_port,
+                    admin: parsed_boot.admin.clone(),
+                });
             }
 
             let timeouts = ConnTimeoutConfig {
@@ -704,9 +826,9 @@ pub unsafe fn run_uefi_service<S: MetalAsyncService>(
                 write_stall_ms: 5_000,
                 ws_idle_ms: 30_000,
             };
-            let mut app_server = {
+            let (mut app_server, mut admin_server) = {
                 let mut st = net.borrow_mut();
-                MetalHttpWsServer::new(
+                let app_server = MetalHttpWsServer::new(
                     st.sockets_mut(),
                     None,
                     HttpServerConfig {
@@ -720,19 +842,44 @@ pub unsafe fn run_uefi_service<S: MetalAsyncService>(
                         timeouts,
                         ..HttpServerConfig::default()
                     },
-                )
+                );
+                let admin_server = match parsed_boot.admin.mode {
+                    AdminMode::DedicatedPort { port } => Some(MetalHttpWsServer::new(
+                        st.sockets_mut(),
+                        None,
+                        HttpServerConfig {
+                            http_port: port,
+                            tls_port: 0,
+                            http_slots: 8,
+                            tls_slots: 0,
+                            tcp_rx_buf_bytes: 16_384,
+                            tcp_tx_buf_bytes: 65_536,
+                            max_req_bytes: 8_192,
+                            timeouts,
+                            ..HttpServerConfig::default()
+                        },
+                    )),
+                    AdminMode::SharedPort | AdminMode::Disabled => None,
+                };
+                (app_server, admin_server)
             };
 
             {
                 let mut s = MetalSerial::new();
                 let _ = writeln!(
                     s,
-                    "[{tag}] service listening on http://{local_ip}:{app_port} (cores={online_cores} shards={local_shards})"
+                    "[{tag}] service listening on http://{local_ip}:{app_port} (name={} cores={online_cores} shards={local_shards} admin={:?})",
+                    service.service_name(),
+                    parsed_boot.admin
                 );
             }
 
+            let mut staged_ap_req: Option<ServiceApRequest> = None;
+            let mut staged_done: Option<ServiceDone> = None;
             let shutdown_at_ms: Cell<Option<u64>> = Cell::new(None);
             let mut last_wdt_ms = 0u64;
+            let mut last_admin_refresh_ms = 0u64;
+            let mut last_admin_completed_seq = 0u64;
             let mut acpi_shutdown = false;
 
             loop {
@@ -744,14 +891,40 @@ pub unsafe fn run_uefi_service<S: MetalAsyncService>(
                     }
                 }
 
-                // 1. Poll Core 0 NIC ingress and complete finished deferred replies.
-                let (rx_delta, polled, had_done, outcome, flush_changed) = {
+                // 1. Drain cross-core AP HTTP requests into Core 0's concurrent dispatcher.
+                let mut had_ap_req = false;
+                while let Some(ap_req) = staged_ap_req.take().or_else(|| ap_req_rx.try_recv().ok())
+                {
+                    had_ap_req = true;
+                    inflight.set(inflight.get().saturating_add(1));
+                    let _ = work_tx.try_send(ServiceWork::Request {
+                        reply_core: ap_req.reply_core,
+                        token: ap_req.token,
+                        req: ap_req.req,
+                    });
+                }
+
+                // 2. Poll Core 0 NIC ingress, complete finished deferred replies, and serve HTTP/Admin.
+                let (
+                    rx_delta,
+                    polled,
+                    had_done,
+                    outcome,
+                    admin_outcome,
+                    flush_changed,
+                    rx_pending,
+                    net_rx,
+                    net_tx,
+                    net_drops,
+                ) = {
                     let mut st = net.borrow_mut();
                     let rx_before = st.rx_packets();
                     let polled = st.poll_ingress();
                     let rx_delta = st.rx_packets().saturating_sub(rx_before);
                     let mut had_done = false;
-                    while let Ok(done) = core0_done_rx.try_recv() {
+                    while let Some(done) =
+                        staged_done.take().or_else(|| core0_done_rx.try_recv().ok())
+                    {
                         had_done = true;
                         app_server.complete_deferred(
                             done.token,
@@ -760,6 +933,9 @@ pub unsafe fn run_uefi_service<S: MetalAsyncService>(
                             &done.resp.body,
                         );
                     }
+                    let rx_snap = st.rx_packets();
+                    let tx_snap = st.tx_packets();
+                    let drops_snap = st.tx_drops();
                     let outcome = app_server.poll(
                         st.sockets_mut(),
                         now_ms,
@@ -776,11 +952,33 @@ pub unsafe fn run_uefi_service<S: MetalAsyncService>(
                                 );
                                 return;
                             }
+                            if matches!(parsed_boot.admin.mode, AdminMode::SharedPort)
+                                && let Some(route) = parsed_boot.admin.match_route(req.path)
+                            {
+                                let fresh = Arc::new(build_service_admin_responses(
+                                    service.as_ref(),
+                                    &parsed_boot,
+                                    arch_label,
+                                    &nic_driver,
+                                    local_ip,
+                                    app_port,
+                                    now_ms,
+                                    clients.clock.unix_now_secs(),
+                                    online_cores,
+                                    rx_snap,
+                                    tx_snap,
+                                    drops_snap,
+                                    &bsp_shared,
+                                ));
+                                bsp_shared.admin_cache.store(Arc::clone(&fresh));
+                                respond_service_admin(route, &fresh, responder, req.keep_alive);
+                                return;
+                            }
                             if let Some(counter) = bsp_shared.ap_requests.first() {
                                 counter.fetch_add(1, Ordering::Relaxed);
                             }
                             let token = responder.defer(req.keep_alive);
-                            bsp_shared.inflight.fetch_add(1, Ordering::AcqRel);
+                            inflight.set(inflight.get().saturating_add(1));
                             let _ = work_tx.try_send(ServiceWork::Request {
                                 reply_core: 0,
                                 token,
@@ -794,11 +992,93 @@ pub unsafe fn run_uefi_service<S: MetalAsyncService>(
                         },
                         |_, _| {},
                     );
+                    let admin_outcome = if let Some(ref mut srv) = admin_server {
+                        srv.poll(
+                            st.sockets_mut(),
+                            now_ms,
+                            rx_delta > 0,
+                            |req, responder| {
+                                if let Some(route) = parsed_boot.admin.match_route(req.path) {
+                                    let fresh = Arc::new(build_service_admin_responses(
+                                        service.as_ref(),
+                                        &parsed_boot,
+                                        arch_label,
+                                        &nic_driver,
+                                        local_ip,
+                                        app_port,
+                                        now_ms,
+                                        clients.clock.unix_now_secs(),
+                                        online_cores,
+                                        rx_snap,
+                                        tx_snap,
+                                        drops_snap,
+                                        &bsp_shared,
+                                    ));
+                                    bsp_shared.admin_cache.store(Arc::clone(&fresh));
+                                    respond_service_admin(
+                                        route,
+                                        &fresh,
+                                        responder,
+                                        req.keep_alive,
+                                    );
+                                } else {
+                                    responder.respond(
+                                        "404 Not Found",
+                                        "application/json",
+                                        b"{\"error\":\"admin_route_not_found\"}",
+                                        req.keep_alive,
+                                    );
+                                }
+                            },
+                            |_, _| {},
+                        )
+                    } else {
+                        Default::default()
+                    };
                     let (_flush_ms, flush_changed) = st.flush_egress();
-                    (rx_delta, polled, had_done, outcome, flush_changed)
+                    (
+                        rx_delta,
+                        polled,
+                        had_done,
+                        outcome,
+                        admin_outcome,
+                        flush_changed,
+                        st.has_rx_pending(),
+                        st.rx_packets(),
+                        st.tx_packets(),
+                        st.tx_drops(),
+                    )
                 };
 
-                // 2. Check ACPI power button or `/shutdown`.
+                // 3. Refresh `:9644/_glommio/*` admin snapshot cache on burst completion
+                //    (so AP RSS cores immediately serve fresh counters) or every 150 ms.
+                let cur_completed = completed_seq.get();
+                let burst_settled =
+                    inflight.get() == 0 && cur_completed != last_admin_completed_seq;
+                if !matches!(parsed_boot.admin.mode, AdminMode::Disabled)
+                    && (burst_settled || now_ms.saturating_sub(last_admin_refresh_ms) >= 150)
+                {
+                    last_admin_refresh_ms = now_ms;
+                    last_admin_completed_seq = cur_completed;
+                    let next = build_service_admin_responses(
+                        service.as_ref(),
+                        &parsed_boot,
+                        arch_label,
+                        &nic_driver,
+                        local_ip,
+                        app_port,
+                        now_ms,
+                        clients.clock.unix_now_secs(),
+                        online_cores,
+                        net_rx,
+                        net_tx,
+                        net_drops,
+                        &bsp_shared,
+                    );
+                    bsp_shared.admin_cache.store(Arc::new(next));
+                }
+
+                // 4. Check ACPI power button or `/shutdown`.
                 if power_button_pressed() {
                     acpi_shutdown = true;
                     bsp_shared.shutdown_requested.store(true, Ordering::Release);
@@ -824,17 +1104,35 @@ pub unsafe fn run_uefi_service<S: MetalAsyncService>(
                     }
                 }
 
-                // 3. Yield cooperatively (never holding `net.borrow_mut()` across `.await`).
-                let busy = rx_delta > 0
+                // 5. Cooperative yield or borrow-safe MSI-X + cross-core channel idle park.
+                let busy = rx_pending
+                    || rx_delta > 0
                     || polled.socket_changed
                     || flush_changed
+                    || had_ap_req
                     || had_done
                     || outcome.has_pending_work
+                    || admin_outcome.has_pending_work
+                    || !ap_req_rx.is_empty()
                     || !core0_done_rx.is_empty();
-                if busy {
+                if inflight.get() > 0 {
+                    if busy {
+                        yield_now().await;
+                    } else {
+                        sleep(Duration::from_millis(1)).await;
+                    }
+                } else if busy {
                     yield_now().await;
                 } else {
-                    sleep(Duration::from_millis(1)).await;
+                    wait_service_core0_idle(
+                        &net,
+                        Duration::from_millis(20),
+                        &mut ap_req_rx,
+                        &mut staged_ap_req,
+                        &mut core0_done_rx,
+                        &mut staged_done,
+                    )
+                    .await;
                 }
             }
 
@@ -855,18 +1153,6 @@ pub unsafe fn run_uefi_service<S: MetalAsyncService>(
         },
     );
 
-    if acpi_powered_off {
-        // SAFETY: All AP cores parked, watchdog disabled, service cleanly terminated.
-        unsafe { system_power_off() }
-    }
-    #[cfg(feature = "qemu-exit")]
-    // SAFETY: Privileged QEMU execution with `isa-debug-exit`.
-    unsafe {
-        glommio_metal_runtime::boot::qemu_exit(0x10)
-    }
-    #[cfg(not(feature = "qemu-exit"))]
-    // SAFETY: All cores halted cleanly; power off via ACPI S5 / PSCI.
-    unsafe {
-        system_power_off()
-    }
+    // SAFETY: All AP cores parked, watchdog disabled, service cleanly terminated.
+    unsafe { finalize_power_off(acpi_powered_off, tag) }
 }

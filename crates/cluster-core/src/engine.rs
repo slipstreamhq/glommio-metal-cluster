@@ -1456,6 +1456,8 @@ impl<P: PartitionState> ClusterEngine<P> {
         ClusterInspectSnapshot {
             schema_version: CLUSTER_INSPECT_SCHEMA_VERSION,
             cluster_name: self.config.cluster_name.clone(),
+            runtime: String::from("glommio-metal"),
+            service_name: String::from("glommio-metal-cluster"),
             node_id: self.node_id,
             node_epoch: self.node_epoch,
             arch: runtime.arch.clone(),
@@ -1494,6 +1496,7 @@ impl<P: PartitionState> ClusterEngine<P> {
             net_tx_packets: runtime.net_tx_packets,
             net_tx_drops: runtime.net_tx_drops,
             app_requests: runtime.app_requests,
+            actors: None,
         }
     }
 

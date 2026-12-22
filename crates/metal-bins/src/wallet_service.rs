@@ -5,8 +5,8 @@ use alloc::{boxed::Box, string::String};
 use core::fmt::Write as _;
 
 use glommio_metal_node::{
-    MetalAsyncService, MetalS3Client, MetalSerial, OwnedServiceRequest, ServiceBootContext,
-    ServiceResponse,
+    ActorInspectState, MetalAsyncService, MetalS3Client, MetalSerial, OwnedServiceRequest,
+    ServiceBootContext, ServiceResponse,
     actor_host::{
         MetalActorRuntime,
         actor_core::{
@@ -37,6 +37,10 @@ pub struct WalletActorMetalService {
 }
 
 impl MetalAsyncService for WalletActorMetalService {
+    fn service_name(&self) -> &'static str {
+        "glommio-metal-wallet"
+    }
+
     async fn init(ctx: ServiceBootContext) -> Result<Self, String> {
         let s3_client = ctx.s3_client.clone().ok_or_else(|| {
             String::from(
@@ -64,16 +68,28 @@ impl MetalAsyncService for WalletActorMetalService {
         Ok(Self { region })
     }
 
-    async fn handle(&mut self, req: OwnedServiceRequest) -> ServiceResponse {
-        let resp = handle_wallet_http(&self.region, &req.method, &req.path, &req.body).await;
-        ServiceResponse {
-            status: resp.status,
-            content_type: resp.content_type,
-            body: resp.body,
-        }
+    async fn handle(&self, req: OwnedServiceRequest) -> ServiceResponse {
+        handle_wallet_http(&self.region, &req.method, &req.path, &req.body).await
     }
 
-    async fn on_shutdown(&mut self) {
+    fn actor_inspect(&self) -> Option<ActorInspectState> {
+        let snap = self.region.observer_snapshot(64);
+        let queued_messages: usize = snap
+            .top_entities
+            .iter()
+            .map(|e| e.mailbox.user_len + e.mailbox.system_len)
+            .sum();
+        Some(ActorInspectState {
+            active_actors: snap.active_entities,
+            active_entities: snap.active_entities,
+            queued_messages,
+            dead_letters: 0,
+            shards: 1,
+            ..Default::default()
+        })
+    }
+
+    async fn on_shutdown(&self) {
         self.region.shutdown().await;
     }
 }

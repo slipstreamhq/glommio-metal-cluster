@@ -6,12 +6,14 @@
 //! unchanged as a single-node standalone server OR as a multi-AZ Raft + SWIM +
 //! S3 cluster purely via `ClusterBootConfig` / IMDSv2 `user_data`.
 
-use alloc::{format, string::String, vec::Vec};
+use alloc::{string::String, vec::Vec};
 use core::{
     fmt,
     net::{Ipv4Addr, SocketAddr},
 };
 
+pub use http1_core::HttpResponse as AppResponse;
+use serde::Serialize;
 use tablet_topology::TabletId;
 
 use crate::{
@@ -55,87 +57,6 @@ impl<'a> AppRequest<'a> {
             forwarded: false,
             no_forward,
         }
-    }
-}
-
-/// Immediate HTTP response returned by [`MetalApp::handle_http`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AppResponse {
-    /// HTTP status line token (for example `"200 OK"`, `"404 Not Found"`).
-    pub status: &'static str,
-    /// HTTP `Content-Type` header value.
-    pub content_type: &'static str,
-    /// Response body bytes.
-    pub body: Vec<u8>,
-}
-
-impl AppResponse {
-    /// Builds an arbitrary HTTP response.
-    #[must_use]
-    pub fn new(status: &'static str, content_type: &'static str, body: Vec<u8>) -> Self {
-        Self {
-            status,
-            content_type,
-            body,
-        }
-    }
-
-    /// `200 OK` JSON response.
-    #[must_use]
-    pub fn ok_json(body: impl Into<Vec<u8>>) -> Self {
-        Self::new("200 OK", "application/json", body.into())
-    }
-
-    /// `200 OK` HTML response.
-    #[must_use]
-    pub fn ok_html(body: impl Into<Vec<u8>>) -> Self {
-        Self::new("200 OK", "text/html; charset=utf-8", body.into())
-    }
-
-    /// `200 OK` binary response.
-    #[must_use]
-    pub fn ok_bytes(body: Vec<u8>) -> Self {
-        Self::new("200 OK", "application/octet-stream", body)
-    }
-
-    /// `400 Bad Request` JSON error.
-    #[must_use]
-    pub fn bad_request(msg: &str) -> Self {
-        Self::new(
-            "400 Bad Request",
-            "application/json",
-            format!("{{\"error\":\"{msg}\"}}\n").into_bytes(),
-        )
-    }
-
-    /// `404 Not Found` JSON error.
-    #[must_use]
-    pub fn not_found(msg: &str) -> Self {
-        Self::new(
-            "404 Not Found",
-            "application/json",
-            format!("{{\"error\":\"{msg}\"}}\n").into_bytes(),
-        )
-    }
-
-    /// `405 Method Not Allowed` JSON error.
-    #[must_use]
-    pub fn method_not_allowed() -> Self {
-        Self::new(
-            "405 Method Not Allowed",
-            "application/json",
-            b"{\"error\":\"method_not_allowed\"}\n".to_vec(),
-        )
-    }
-
-    /// `503 Service Unavailable` JSON error.
-    #[must_use]
-    pub fn service_unavailable(msg: &str) -> Self {
-        Self::new(
-            "503 Service Unavailable",
-            "application/json",
-            format!("{{\"error\":\"{msg}\"}}\n").into_bytes(),
-        )
     }
 }
 
@@ -682,18 +603,21 @@ impl<'a, P: PartitionState> AppContext<'a, P> {
                 epoch,
             };
         }
-        let hint_str = match owner_node {
-            Some(n) => format!("{n}"),
-            None => String::from("null"),
-        };
-        AppOutcome::Respond(AppResponse::new(
-            "409 Conflict",
-            "application/json",
-            format!(
-                "{{\"error\":\"not_owner\",\"tablet\":{tablet_id},\"owner_node\":{hint_str},\"epoch\":{epoch}}}\n"
-            )
-            .into_bytes(),
-        ))
+        #[derive(Serialize)]
+        struct NotOwnerBody {
+            error: &'static str,
+            tablet: u32,
+            owner_node: Option<u32>,
+            epoch: u64,
+        }
+        let body = serde_json::to_vec(&NotOwnerBody {
+            error: "not_owner",
+            tablet: tablet_id,
+            owner_node,
+            epoch,
+        })
+        .unwrap_or_else(|_| b"{\"error\":\"not_owner\"}".to_vec());
+        AppOutcome::Respond(AppResponse::json("409 Conflict", body))
     }
 
     /// Returns all `(tablet_id, epoch)` pairs currently owned and ready (not
@@ -930,26 +854,50 @@ impl MetalApp for KvApp {
         ctx: &mut AppContext<'_, Self::Partition>,
     ) -> AppOutcome {
         if req.method == "GET" && req.path == "/" {
-            return AppOutcome::Respond(AppResponse::ok_json(
-                format!(
-                    "{{\"service\":\"{}\",\"cluster\":\"{}\",\"node_id\":{},\"az\":\"{}\",\"raft_role\":\"{}\",\"topology_epoch\":{},\"num_tablets\":{},\"endpoints\":{{\"kv\":\"GET/PUT /kv/<key>\",\"checkpoint\":\"POST /checkpoint\"}}}}\n",
-                    self.service_name(),
-                    ctx.cluster_name(),
-                    ctx.node_id(),
-                    ctx.az(),
-                    ctx.raft_role_str(),
-                    ctx.topology_epoch(),
-                    ctx.num_tablets()
-                )
-                .into_bytes(),
-            ));
+            #[derive(Serialize)]
+            struct Endpoints {
+                kv: &'static str,
+                checkpoint: &'static str,
+            }
+            #[derive(Serialize)]
+            struct KvInfo<'a> {
+                service: &'static str,
+                cluster: &'a str,
+                node_id: u32,
+                az: &'a str,
+                raft_role: &'static str,
+                topology_epoch: u64,
+                num_tablets: u32,
+                endpoints: Endpoints,
+            }
+            let body = serde_json::to_vec(&KvInfo {
+                service: self.service_name(),
+                cluster: ctx.cluster_name(),
+                node_id: ctx.node_id(),
+                az: ctx.az(),
+                raft_role: ctx.raft_role_str(),
+                topology_epoch: ctx.topology_epoch(),
+                num_tablets: ctx.num_tablets(),
+                endpoints: Endpoints {
+                    kv: "GET/PUT /kv/<key>",
+                    checkpoint: "POST /checkpoint",
+                },
+            })
+            .unwrap_or_else(|_| b"{}".to_vec());
+            return AppOutcome::Respond(AppResponse::ok_json(body));
         }
 
         if req.method == "POST" && req.path == "/checkpoint" {
+            #[derive(Serialize)]
+            struct CheckpointResp {
+                triggered_checkpoints: usize,
+            }
             let count = ctx.trigger_checkpoints();
-            return AppOutcome::Respond(AppResponse::ok_json(
-                format!("{{\"triggered_checkpoints\":{count}}}\n").into_bytes(),
-            ));
+            let body = serde_json::to_vec(&CheckpointResp {
+                triggered_checkpoints: count,
+            })
+            .unwrap_or_else(|_| b"{}".to_vec());
+            return AppOutcome::Respond(AppResponse::ok_json(body));
         }
 
         if let Some(key) = req.path.strip_prefix("/kv/") {
@@ -964,11 +912,17 @@ impl MetalApp for KvApp {
                     ));
                 }
                 KeyRoute::Hydrating { tablet_id } => {
-                    return AppOutcome::Respond(AppResponse::new(
-                        "503 Service Unavailable",
-                        "application/json",
-                        format!("{{\"error\":\"hydrating\",\"tablet\":{tablet_id}}}\n").into_bytes(),
-                    ));
+                    #[derive(Serialize)]
+                    struct HydratingBody {
+                        error: &'static str,
+                        tablet: u32,
+                    }
+                    let body = serde_json::to_vec(&HydratingBody {
+                        error: "hydrating",
+                        tablet: tablet_id,
+                    })
+                    .unwrap_or_else(|_| b"{\"error\":\"hydrating\"}".to_vec());
+                    return AppOutcome::Respond(AppResponse::json("503 Service Unavailable", body));
                 }
                 KeyRoute::OtherCore {
                     target_core,
@@ -999,14 +953,21 @@ impl MetalApp for KvApp {
                     return match req.method {
                         "GET" => match part.state().and_then(|kv| kv.get(key)) {
                             Some(val) => AppOutcome::Respond(AppResponse::ok_bytes(val.to_vec())),
-                            None => AppOutcome::Respond(AppResponse::new(
-                                "404 Not Found",
-                                "application/json",
-                                format!(
-                                    "{{\"error\":\"not_found\",\"tablet\":{tid},\"node\":{node_id}}}\n"
-                                )
-                                .into_bytes(),
-                            )),
+                            None => {
+                                #[derive(Serialize)]
+                                struct MissingBody {
+                                    error: &'static str,
+                                    tablet: u32,
+                                    node: u32,
+                                }
+                                let body = serde_json::to_vec(&MissingBody {
+                                    error: "not_found",
+                                    tablet: tid,
+                                    node: node_id,
+                                })
+                                .unwrap_or_else(|_| b"{\"error\":\"not_found\"}".to_vec());
+                                AppOutcome::Respond(AppResponse::json("404 Not Found", body))
+                            }
                         },
                         "PUT" | "POST" => {
                             let mut wal_payload = Vec::with_capacity(key.len() + 1 + req.body.len());
@@ -1016,12 +977,23 @@ impl MetalApp for KvApp {
                             let (lsn, ()) = part.mutate(Some(wal_payload), |kv| {
                                 kv.put(String::from(key), req.body.to_vec());
                             });
-                            AppOutcome::Respond(AppResponse::ok_json(
-                                format!(
-                                    "{{\"ok\":true,\"node\":{node_id},\"tablet\":{tid},\"epoch\":{epoch},\"lsn\":{lsn}}}\n"
-                                )
-                                .into_bytes(),
-                            ))
+                            #[derive(Serialize)]
+                            struct PutResp {
+                                ok: bool,
+                                node: u32,
+                                tablet: u32,
+                                epoch: u64,
+                                lsn: u64,
+                            }
+                            let body = serde_json::to_vec(&PutResp {
+                                ok: true,
+                                node: node_id,
+                                tablet: tid,
+                                epoch,
+                                lsn,
+                            })
+                            .unwrap_or_else(|_| b"{\"ok\":true}".to_vec());
+                            AppOutcome::Respond(AppResponse::ok_json(body))
                         }
                         _ => AppOutcome::Respond(AppResponse::method_not_allowed()),
                     };

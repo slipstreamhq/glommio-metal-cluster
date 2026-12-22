@@ -12,16 +12,18 @@ categories   = ["no-std", "network-programming", "concurrency"]
 
 [features]
 default = ["std"]
-std     = ["glommio-cluster-inspect/std", "serde_json/std"]
+std     = ["glommio-cluster-inspect/std", "http1-core/std", "serde/std", "serde_json/std"]
 
 [dependencies]
-glommio-cluster-inspect = { path = "../cluster-inspect", default-features = false }
+glommio-cluster-inspect = { git = "https://github.com/slipstreamhq/cluster-inspect.git", rev = "57ba523", default-features = false }
+http1-core              = { git = "https://github.com/slipstreamhq/http1-core.git", rev = "1a699c6", default-features = false }
 journal-core            = { git = "https://github.com/slipstreamhq/journal-core.git", rev = "1a9ab33" }
 raft-fsm                = { git = "https://github.com/slipstreamhq/raft-core.git", rev = "709e90b" }
+serde                   = { version = "1", default-features = false, features = ["alloc", "derive"] }
 serde_json              = { version = "1", default-features = false, features = ["alloc"] }
 swim-gossip             = { git = "https://github.com/slipstreamhq/swim-core.git", rev = "a4f8e38" }
 tablet-topology         = { git = "https://github.com/slipstreamhq/tablet-topology.git", rev = "4cceb3c" }
 
 [dev-dependencies]
 futures-lite = "2"
-s3-core      = { git = "https://github.com/slipstreamhq/s3-core.git", rev = "203abe3", default-features = false }
+s3-core      = { git = "https://github.com/slipstreamhq/s3-core.git", rev = "15f60e8", default-features = false }

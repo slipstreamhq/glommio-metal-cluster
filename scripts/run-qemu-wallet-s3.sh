@@ -246,11 +246,37 @@ st, ov = req("POST", "/wallets/alice/debit", json.dumps({"amount": 99999}))
 assert st == 409, (st, ov)
 print("  POST overdraft            ->", st, ov)
 
-# 5. Burst 10 GETs so multi-queue RSS exercises AP cores too
-for i in range(10):
-    st, g = req("GET", "/wallets/alice")
-    assert st == 200 and g["balance"] == PRE_BAL + 10, (i, st, g)
-print("  10x  GET /wallets/alice verified!")
+# 5. Burst 10 truly concurrent GETs so multi-queue RSS + spawn_local run in parallel
+from concurrent.futures import ThreadPoolExecutor
+with ThreadPoolExecutor(max_workers=5) as pool:
+    futs = [pool.submit(req, "GET", "/wallets/alice") for _ in range(10)]
+    for i, f in enumerate(futs):
+        st, g = f.result()
+        assert st == 200 and g["balance"] == PRE_BAL + 10, (i, st, g)
+print("  10x  concurrent GET /wallets/alice verified!")
+
+# 6. Verify unified Tier 0 admin endpoints on dedicated :9644/_glommio/{cluster,metrics,health}
+ADMIN = "http://10.0.42.11:9644"
+with urllib.request.urlopen(ADMIN + "/_glommio/cluster", timeout=10) as resp:
+    assert resp.status == 200
+    snap = json.loads(resp.read().decode())
+assert snap["runtime"] == "glommio-metal", snap
+assert snap["service_name"] == "glommio-metal-wallet", snap
+assert snap["app_requests"] >= 14, snap
+assert snap["actors"] is not None and snap["actors"]["active_entities"] >= 1, snap
+print("  GET  :9644/_glommio/cluster ->", snap["runtime"], snap["service_name"], "actors=", snap["actors"])
+
+with urllib.request.urlopen(ADMIN + "/_glommio/metrics", timeout=10) as resp:
+    assert resp.status == 200
+    prom = resp.read().decode()
+assert "glommio_actors_active_entities " in prom, prom
+print("  GET  :9644/_glommio/metrics -> 200 Prometheus text OK")
+
+with urllib.request.urlopen(ADMIN + "/_glommio/health", timeout=10) as resp:
+    assert resp.status == 200
+    ah = json.loads(resp.read().decode())
+assert ah["ok"] is True and ah["service_name"] == "glommio-metal-wallet", ah
+print("  GET  :9644/_glommio/health  ->", ah)
 PY
 
 echo "==> Sending QMP ACPI system_powerdown and verifying fast S5 exit..."

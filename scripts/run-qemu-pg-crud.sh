@@ -273,11 +273,37 @@ st, u1 = req("PUT", "/items/1", json.dumps({"name": "baremetal-ena-v2", "qty": 8
 assert st == 200 and u1 == {"id": 1, "name": "baremetal-ena-v2", "qty": 8}, (st, u1)
 print("  PUT  /items/1 ->", st, u1)
 
-# Burst 12 concurrent-ish GETs across multiple ports so multi-queue RSS exercises AP cores too
-for i in range(12):
-    st, g = req("GET", "/items/1")
-    assert st == 200 and g["name"] == "baremetal-ena-v2" and g["qty"] == 8, (i, st, g)
-print("  12x  GET /items/1 verified!")
+# Burst 12 truly concurrent GETs across multiple ports so multi-queue RSS + spawn_local execute in parallel
+from concurrent.futures import ThreadPoolExecutor
+with ThreadPoolExecutor(max_workers=6) as pool:
+    futs = [pool.submit(req, "GET", "/items/1") for _ in range(12)]
+    for i, f in enumerate(futs):
+        st, g = f.result()
+        assert st == 200 and g["name"] == "baremetal-ena-v2" and g["qty"] == 8, (i, st, g)
+print("  12x  concurrent GET /items/1 verified!")
+
+# Verify unified Tier 0 admin endpoints on dedicated :9644/_glommio/{cluster,metrics,health}
+ADMIN = "http://10.0.42.11:9644"
+with urllib.request.urlopen(ADMIN + "/_glommio/cluster", timeout=10) as resp:
+    assert resp.status == 200
+    snap = json.loads(resp.read().decode())
+assert snap["runtime"] == "glommio-metal", snap
+assert snap["service_name"] == "glommio-metal-pg-crud", snap
+assert snap["app_requests"] >= 16, snap
+assert snap.get("actors") is None, snap
+print("  GET  :9644/_glommio/cluster ->", snap["runtime"], snap["service_name"], "app_requests=", snap["app_requests"])
+
+with urllib.request.urlopen(ADMIN + "/_glommio/metrics", timeout=10) as resp:
+    assert resp.status == 200
+    prom = resp.read().decode()
+assert "glommio_app_requests_total " in prom, prom
+print("  GET  :9644/_glommio/metrics -> 200 Prometheus text OK")
+
+with urllib.request.urlopen(ADMIN + "/_glommio/health", timeout=10) as resp:
+    assert resp.status == 200
+    ah = json.loads(resp.read().decode())
+assert ah["ok"] is True and ah["runtime"] == "glommio-metal", ah
+print("  GET  :9644/_glommio/health  ->", ah)
 
 st, d2 = req("DELETE", "/items/2")
 assert st == 200 and d2 == {"deleted": True, "id": 2}, (st, d2)

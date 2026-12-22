@@ -1,7 +1,6 @@
 [workspace]
 resolver = "3"
 members = [
-    "crates/cluster-inspect",
     "crates/cluster-core",
     "crates/ticker-app",
     "crates/pg-crud-app",

@@ -26,15 +26,17 @@ qemu-exit = []
 
 [dependencies]
 actor-core                 = { git = "https://github.com/slipstreamhq/actor-core.git", rev = "945c8a4", default-features = false, optional = true }
-actor-store-s3             = { git = "https://github.com/slipstreamhq/s3-core.git", rev = "203abe3", default-features = false, optional = true }
-glommio-cluster-inspect    = { path = "../cluster-inspect", default-features = false }
+actor-store-s3             = { git = "https://github.com/slipstreamhq/s3-core.git", rev = "15f60e8", default-features = false, optional = true }
+glommio-cluster-inspect    = { git = "https://github.com/slipstreamhq/cluster-inspect.git", rev = "57ba523", default-features = false }
 glommio-metal-cluster-core = { path = "../cluster-core", default-features = false }
 glommio-metal-drivers      = { git = "https://github.com/slipstreamhq/glommio-metal-drivers.git", rev = "542adae", features = ["runtime"] }
 glommio-metal-hal          = { git = "https://github.com/slipstreamhq/glommio-metal-hal.git", rev = "9376a62", default-features = false, features = ["alloc"] }
-glommio-metal-net          = { git = "https://github.com/slipstreamhq/glommio-metal-net.git", rev = "e319f19", features = ["metal-net", "http", "tcp-client", "http-client", "aws-s3"] }
+glommio-metal-net          = { git = "https://github.com/slipstreamhq/glommio-metal-net.git", rev = "69b1a1a", features = ["metal-net", "http", "tcp-client", "http-client", "aws-s3"] }
 glommio-metal-runtime      = { git = "https://github.com/slipstreamhq/glommio-metal-runtime.git", rev = "9b22994", default-features = false, features = ["shardheap"] }
+http1-core                 = { git = "https://github.com/slipstreamhq/http1-core.git", rev = "1a699c6", default-features = false }
 journal-core               = { git = "https://github.com/slipstreamhq/journal-core.git", rev = "1a9ab33", default-features = false }
 pg-client-core             = { git = "https://github.com/slipstreamhq/pg-client-core.git", rev = "449cbb6", default-features = false }
+serde_json                 = { version = "1", default-features = false, features = ["alloc"] }
 # Force pure-software SHA-1/SHA-2 crates on UEFI/bare-metal `-sse` targets so
 # LLVM never ICEs on SSE/SHA-NI intrinsics at -O0.
 sha1 = { version = "0.10", default-features = false, features = ["force-soft"] }
