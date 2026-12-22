@@ -1,0 +1,61 @@
+[package]
+name         = "glommio-metal-bins"
+version      = "0.1.0"
+edition      = "2024"
+rust-version = "1.100"
+license      = "Apache-2.0 OR MIT"
+description  = "Thin bare-metal UEFI deployment binaries composing the reusable glommio-metal-node Layer 4 SDK with leaf #![no_std] application crates (KvApp, TickerApp, PgCrud, WalletActor)."
+repository   = "https://github.com/slipstreamhq/glommio-metal-cluster"
+publish      = false
+
+[lib]
+name = "glommio_metal_bins"
+path = "src/lib.rs"
+
+[[bin]]
+name = "glommio-metal-cluster-node"
+path = "src/bin/cluster.rs"
+test = false
+
+[[bin]]
+name = "glommio-metal-ticker-node"
+path = "src/bin/ticker.rs"
+test = false
+
+[[bin]]
+name = "glommio-metal-pg-crud-node"
+path = "src/bin/pg_crud.rs"
+test = false
+
+[[bin]]
+name = "glommio-metal-wallet-node"
+path = "src/bin/wallet.rs"
+required-features = ["actor"]
+test = false
+
+[features]
+default   = []
+# Enables opt-in actor-core + actor-store-s3 wallet binary (zero cost when disabled).
+actor     = ["glommio-metal-node/actor", "dep:glommio-metal-wallet-app"]
+# Enables GET /shutdown -> isa-debug-exit (0x10) for local QEMU automated tests.
+# Never enable this feature in production or AWS EC2 images.
+qemu-exit = ["glommio-metal-node/qemu-exit"]
+
+[dependencies]
+glommio-metal-node        = { path = "../metal-node" }
+glommio-metal-pg-crud-app = { path = "../pg-crud-app", default-features = false }
+glommio-metal-ticker-app  = { path = "../ticker-app", default-features = false }
+glommio-metal-wallet-app  = { path = "../wallet-actor-app", default-features = false, optional = true }
+# Force pure-software SHA-1/SHA-2 crates on UEFI/bare-metal `-sse` targets so
+# LLVM never ICEs on SSE/SHA-NI intrinsics at -O0.
+sha1 = { version = "0.10", default-features = false, features = ["force-soft"] }
+sha2 = { version = "0.10", default-features = false, features = ["force-soft"] }
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic         = "abort"
+opt-level     = 3
+lto           = "thin"
+codegen-units = 1

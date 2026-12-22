@@ -53,7 +53,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 TARGET="x86_64-unknown-uefi"
-EFI_BIN="$ROOT_DIR/crates/metal-node/target/$TARGET/release/${BIN_NAME}.efi"
+EFI_BIN="$ROOT_DIR/crates/metal-bins/target/$TARGET/release/${BIN_NAME}.efi"
 OBSERVER_BIN="$ROOT_DIR/target/release/glommio-cluster-observer"
 
 OVMF_BIOS=""
@@ -74,7 +74,7 @@ if [[ "$INNER_MODE" -eq 0 ]]; then
         echo "==> Building glommio-cluster-observer (release)..."
         (cd "$ROOT_DIR" && cargo build --release -p glommio-cluster-observer)
         echo "==> Building ${BIN_NAME} (release, features=qemu-exit, target=$TARGET)..."
-        (cd "$ROOT_DIR/crates/metal-node" && cargo build --release --target "$TARGET" --bin "$BIN_NAME" --features qemu-exit)
+        (cd "$ROOT_DIR/crates/metal-bins" && cargo build --release --target "$TARGET" --bin "$BIN_NAME" --features qemu-exit)
     fi
 
     if [[ ! -f "$EFI_BIN" ]]; then

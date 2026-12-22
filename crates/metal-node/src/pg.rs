@@ -1,21 +1,21 @@
 //! Bare-metal PostgreSQL v3 transport adapter ([`MetalPgStream`]) and
 //! [`connect_metal_postgres`] helper bridging [`glommio_metal_net::MetalClientStream`]
 //! to [`pg_client_core::portable::PgClient`].
+//!
+//! Pure Layer 4 SDK transport module with zero dependency on any example or
+//! leaf application crate.
 
 use alloc::{format, rc::Rc, string::String, sync::Arc};
-use core::{cell::RefCell, fmt::Write as _, time::Duration};
+use core::{cell::RefCell, time::Duration};
 
 use glommio_metal_net::{
     MetalClientStream, MetalDnsResolver, MetalNetError, MetalNetStack, MetalTcpStream,
     fill_metal_random, rustls::ClientConfig, rustls_pki_types::ServerName,
 };
-use glommio_metal_runtime::boot::MetalSerial;
 pub use pg_client_core::portable::{
     PgAsyncStream, PgClient, PgColumn, PgConnectConfig, PgParam, PgRow, PgServerError, PgSslMode,
     PgWireError, SqlExecutor, TransactionStatus,
 };
-
-use crate::service::{MetalAsyncService, OwnedServiceRequest, ServiceBootContext, ServiceResponse};
 
 /// Default per-operation TCP/TLS timeout for bare-metal PostgreSQL connections.
 pub const DEFAULT_PG_IO_TIMEOUT: Duration = Duration::from_secs(10);
@@ -141,110 +141,4 @@ pub async fn connect_metal_postgres_on_stack(
 ) -> Result<MetalPgClient, PgWireError> {
     let resolver = MetalDnsResolver::new(net, None);
     connect_metal_postgres(&resolver, tls_config, connstr, timeout).await
-}
-
-/// Ready-to-run [`MetalAsyncService`] hosting [`glommio_metal_pg_crud_app`]
-/// over [`MetalPgClient`] with zero actor or Raft/SWIM dependencies.
-///
-/// Reads `pg_url=` (or `database_url=`) from EC2 IMDSv2 `user_data` (defaulting
-/// to `"host=10.0.42.1 port=5432 user=postgres password=metalpass dbname=postgres sslmode=disable"`).
-pub struct PgCrudMetalService {
-    dns: MetalDnsResolver,
-    tls_config: Option<Arc<ClientConfig>>,
-    connstr: String,
-    client: Option<MetalPgClient>,
-}
-
-impl PgCrudMetalService {
-    async fn ensure_connected(&mut self) -> Result<&mut MetalPgClient, PgWireError> {
-        if self.client.is_none() {
-            let mut client = connect_metal_postgres(
-                &self.dns,
-                self.tls_config.clone(),
-                &self.connstr,
-                DEFAULT_PG_IO_TIMEOUT,
-            )
-            .await?;
-            glommio_metal_pg_crud_app::ensure_schema(&mut client).await?;
-            self.client = Some(client);
-        }
-        Ok(self.client.as_mut().expect("just initialized"))
-    }
-}
-
-impl MetalAsyncService for PgCrudMetalService {
-    async fn init(ctx: ServiceBootContext) -> Result<Self, String> {
-        let connstr = ctx
-            .user_data_kv("pg_url")
-            .or_else(|| ctx.user_data_kv("database_url"))
-            .unwrap_or(
-                "host=10.0.42.1 port=5432 user=postgres password=metalpass dbname=postgres sslmode=disable",
-            );
-        let connstr = String::from(connstr);
-        let mut s = MetalSerial::new();
-        let _ = writeln!(s, "[metal-pg-crud] connecting to PostgreSQL...");
-        let mut svc = Self {
-            dns: ctx.dns,
-            tls_config: ctx.tls_config,
-            connstr,
-            client: None,
-        };
-        match svc.ensure_connected().await {
-            Ok(client) => {
-                let ver = client
-                    .server_params()
-                    .get("server_version")
-                    .map(String::as_str)
-                    .unwrap_or("unknown");
-                let _ = writeln!(
-                    s,
-                    "[metal-pg-crud] connected to PostgreSQL {ver} (pid={}), schema ready",
-                    client.process_id()
-                );
-            }
-            Err(err) => {
-                let _ = writeln!(
-                    s,
-                    "[metal-pg-crud] initial PostgreSQL connect failed ({err}); will retry on request"
-                );
-            }
-        }
-        Ok(svc)
-    }
-
-    async fn handle(&mut self, req: OwnedServiceRequest) -> ServiceResponse {
-        match self.ensure_connected().await {
-            Ok(client) => {
-                let resp = glommio_metal_pg_crud_app::handle_http_request(
-                    client,
-                    &req.method,
-                    &req.path,
-                    &req.body,
-                )
-                .await;
-                if resp.status.starts_with("50") {
-                    // Drop potentially broken TCP stream so the next request reconnects cleanly.
-                    if let Some(c) = self.client.take() {
-                        let _ = c.terminate().await;
-                    }
-                }
-                ServiceResponse {
-                    status: resp.status,
-                    content_type: resp.content_type,
-                    body: resp.body,
-                }
-            }
-            Err(err) => ServiceResponse {
-                status: "503 Service Unavailable",
-                content_type: "application/json",
-                body: format!("{{\"error\":\"database connect failed: {err}\"}}").into_bytes(),
-            },
-        }
-    }
-
-    async fn on_shutdown(&mut self) {
-        if let Some(client) = self.client.take() {
-            let _ = client.terminate().await;
-        }
-    }
 }

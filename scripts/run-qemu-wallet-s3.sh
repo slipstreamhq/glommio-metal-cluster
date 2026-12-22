@@ -39,7 +39,7 @@ done
 
 TARGET="x86_64-unknown-uefi"
 BIN_NAME="glommio-metal-wallet-node"
-EFI_BIN="$ROOT_DIR/crates/metal-node/target/$TARGET/release/${BIN_NAME}.efi"
+EFI_BIN="$ROOT_DIR/crates/metal-bins/target/$TARGET/release/${BIN_NAME}.efi"
 
 OVMF_BIOS=""
 for c in /usr/share/edk2/x64/OVMF.4m.fd /usr/share/edk2-ovmf/x64/OVMF.4m.fd /usr/share/OVMF/OVMF.fd; do
@@ -53,7 +53,7 @@ fi
 if [[ "$INNER_MODE" -eq 0 ]]; then
     if [[ "$SKIP_BUILD" -eq 0 ]]; then
         echo "==> Building ${BIN_NAME} (release, features=actor,qemu-exit, target=$TARGET)..."
-        (cd "$ROOT_DIR/crates/metal-node" && cargo build --release --target "$TARGET" --bin "$BIN_NAME" --features actor,qemu-exit)
+        (cd "$ROOT_DIR/crates/metal-bins" && cargo build --release --target "$TARGET" --bin "$BIN_NAME" --features actor,qemu-exit)
     fi
     echo "==> Building Tokio LocalSet WalletActor verifier test binary..."
     (cd "$ROOT_DIR" && cargo test --offline -p glommio-metal-wallet-app --features std --no-run)

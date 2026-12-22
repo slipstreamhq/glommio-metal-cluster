@@ -13,10 +13,10 @@ default = []
 std     = ["actor-core/std"]
 
 [dependencies]
-actor-core = { git = "https://github.com/slipstreamhq/actor-core.git", rev = "65a6f28", default-features = false }
+actor-core = { git = "https://github.com/slipstreamhq/actor-core.git", rev = "945c8a4", default-features = false }
 
 [dev-dependencies]
-actor-core     = { git = "https://github.com/slipstreamhq/actor-core.git", rev = "65a6f28", features = ["sim", "std"] }
-actor-store-s3 = { git = "https://github.com/slipstreamhq/s3-core.git", rev = "379398c", features = ["std"] }
-s3-tokio       = { git = "https://github.com/slipstreamhq/s3-core.git", rev = "379398c" }
+actor-core     = { git = "https://github.com/slipstreamhq/actor-core.git", rev = "945c8a4", features = ["sim", "std"] }
+actor-store-s3 = { git = "https://github.com/slipstreamhq/s3-core.git", rev = "203abe3", features = ["std"] }
+s3-tokio       = { git = "https://github.com/slipstreamhq/s3-core.git", rev = "203abe3" }
 tokio          = { version = "1", features = ["macros", "rt", "time"] }

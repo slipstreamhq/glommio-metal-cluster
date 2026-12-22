@@ -4,34 +4,13 @@ version      = "0.1.0"
 edition      = "2024"
 rust-version = "1.100"
 license      = "Apache-2.0 OR MIT"
-description  = "Reusable pure-Rust Layer 4 bare-metal UEFI node SDK & cluster runner (`MetalApp` + `metal_node_main!`) with SWIM, Raft, NVMe WAL, S3 hydration, transparent cross-node HTTP forwarding, and fast ACPI/PSCI graceful shutdown."
+description  = "Reusable pure-Rust Layer 4 bare-metal UEFI node SDK & cluster runner (`MetalApp` + `metal_node_main!`, `MetalAsyncService` + `metal_service_main!`) with SWIM, Raft, NVMe WAL, S3 hydration, PostgreSQL transport, opt-in actor-core hosting, transparent cross-node HTTP forwarding, and fast ACPI/PSCI graceful shutdown."
 repository   = "https://github.com/slipstreamhq/glommio-metal-cluster"
 publish      = false
 
 [lib]
 name = "glommio_metal_node"
 path = "src/lib.rs"
-
-[[bin]]
-name = "glommio-metal-cluster-node"
-path = "src/main.rs"
-test = false
-
-[[bin]]
-name = "glommio-metal-ticker-node"
-path = "src/bin/ticker.rs"
-test = false
-
-[[bin]]
-name = "glommio-metal-pg-crud-node"
-path = "src/bin/pg_crud.rs"
-test = false
-
-[[bin]]
-name = "glommio-metal-wallet-node"
-path = "src/bin/wallet.rs"
-required-features = ["actor"]
-test = false
 
 [features]
 default   = []
@@ -40,24 +19,20 @@ actor     = [
     "glommio-metal-runtime/actor-core",
     "dep:actor-core",
     "dep:actor-store-s3",
-    "dep:glommio-metal-wallet-app",
 ]
 # Enables GET /shutdown -> isa-debug-exit (0x10) for local QEMU automated tests.
 # Never enable this feature in production or AWS EC2 images.
 qemu-exit = []
 
 [dependencies]
-actor-core                 = { git = "https://github.com/slipstreamhq/actor-core.git", rev = "65a6f28", default-features = false, optional = true }
-actor-store-s3             = { git = "https://github.com/slipstreamhq/s3-core.git", rev = "379398c", default-features = false, optional = true }
+actor-core                 = { git = "https://github.com/slipstreamhq/actor-core.git", rev = "945c8a4", default-features = false, optional = true }
+actor-store-s3             = { git = "https://github.com/slipstreamhq/s3-core.git", rev = "203abe3", default-features = false, optional = true }
 glommio-cluster-inspect    = { path = "../cluster-inspect", default-features = false }
 glommio-metal-cluster-core = { path = "../cluster-core", default-features = false }
-glommio-metal-pg-crud-app  = { path = "../pg-crud-app", default-features = false }
-glommio-metal-ticker-app   = { path = "../ticker-app", default-features = false }
-glommio-metal-wallet-app   = { path = "../wallet-actor-app", default-features = false, optional = true }
-glommio-metal-drivers      = { git = "https://github.com/slipstreamhq/glommio-metal-drivers.git", rev = "f5f1fff", features = ["runtime"] }
+glommio-metal-drivers      = { git = "https://github.com/slipstreamhq/glommio-metal-drivers.git", rev = "542adae", features = ["runtime"] }
 glommio-metal-hal          = { git = "https://github.com/slipstreamhq/glommio-metal-hal.git", rev = "9376a62", default-features = false, features = ["alloc"] }
-glommio-metal-net          = { git = "https://github.com/slipstreamhq/glommio-metal-net.git", rev = "68f7f27", features = ["metal-net", "http", "tcp-client", "http-client", "aws-s3"] }
-glommio-metal-runtime      = { git = "https://github.com/slipstreamhq/glommio-metal-runtime.git", rev = "4a819f2", default-features = false, features = ["shardheap"] }
+glommio-metal-net          = { git = "https://github.com/slipstreamhq/glommio-metal-net.git", rev = "e319f19", features = ["metal-net", "http", "tcp-client", "http-client", "aws-s3"] }
+glommio-metal-runtime      = { git = "https://github.com/slipstreamhq/glommio-metal-runtime.git", rev = "9b22994", default-features = false, features = ["shardheap"] }
 journal-core               = { git = "https://github.com/slipstreamhq/journal-core.git", rev = "1a9ab33", default-features = false }
 pg-client-core             = { git = "https://github.com/slipstreamhq/pg-client-core.git", rev = "449cbb6", default-features = false }
 # Force pure-software SHA-1/SHA-2 crates on UEFI/bare-metal `-sse` targets so

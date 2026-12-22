@@ -35,6 +35,8 @@ pub use crate::service::{
     MetalAsyncService, MetalS3Client, OwnedServiceRequest, ServiceBootContext, ServiceResponse,
     run_uefi_service,
 };
+pub use glommio_metal_net::{MetalDnsResolver, rustls::ClientConfig};
+pub use glommio_metal_runtime::boot::MetalSerial;
 
 use alloc::{collections::BTreeMap, format, rc::Rc, string::String, sync::Arc, vec, vec::Vec};
 use core::{
@@ -79,7 +81,7 @@ pub use glommio_metal_runtime::glommio_metal_shardheap::shardheap::ShardAlloc;
 use glommio_metal_runtime::{
     MetalReceiver, MetalSender, MetalTakeCell, ShardHeapHooks,
     boot::{
-        MetalBootConfig, MetalEarlyBoot, MetalSerial, ShardContext, acpi_power_info,
+        MetalBootConfig, MetalEarlyBoot, ShardContext, acpi_power_info,
         power_button_pressed, system_power_off,
     },
     device_irq_vector, metal_unbounded_channel, now, sleep, spawn_local, yield_now,
@@ -546,7 +548,7 @@ async fn ap_entry_main<A: MetalApp>(ctx: ShardContext, shared: Arc<ClusterShared
                     req.method,
                     req.path,
                     req.raw_path,
-                    req.body.as_bytes(),
+                    req.body,
                 );
                 if has_header_truthy(req.headers_raw, "x-glommio-forwarded") {
                     app_req.forwarded = true;
@@ -575,7 +577,7 @@ async fn ap_entry_main<A: MetalApp>(ctx: ShardContext, shared: Arc<ClusterShared
                                 method: String::from(req.method),
                                 path: String::from(req.path),
                                 raw_path: String::from(req.raw_path),
-                                body: req.body.as_bytes().to_vec(),
+                                body: req.body.to_vec(),
                                 forwarded: app_req.forwarded,
                                 no_forward: app_req.no_forward,
                             });
@@ -590,7 +592,7 @@ async fn ap_entry_main<A: MetalApp>(ctx: ShardContext, shared: Arc<ClusterShared
                             owner_addr: owner_http_addr,
                             method: String::from(req.method),
                             raw_path: String::from(req.raw_path),
-                            body: req.body.as_bytes().to_vec(),
+                            body: req.body.to_vec(),
                         });
                     }
                 }
@@ -2047,7 +2049,7 @@ pub unsafe fn run_uefi_app<A: MetalApp>(
                                 req.method,
                                 req.path,
                                 req.raw_path,
-                                req.body.as_bytes(),
+                                req.body,
                             );
                             if has_header_truthy(req.headers_raw, "x-glommio-forwarded") {
                                 app_req.forwarded = true;
@@ -2077,7 +2079,7 @@ pub unsafe fn run_uefi_app<A: MetalApp>(
                                             method: String::from(req.method),
                                             path: String::from(req.path),
                                             raw_path: String::from(req.raw_path),
-                                            body: req.body.as_bytes().to_vec(),
+                                            body: req.body.to_vec(),
                                             forwarded: app_req.forwarded,
                                             no_forward: app_req.no_forward,
                                         });
@@ -2093,7 +2095,7 @@ pub unsafe fn run_uefi_app<A: MetalApp>(
                                         owner_addr: owner_http_addr,
                                         method: String::from(req.method),
                                         raw_path: String::from(req.raw_path),
-                                        body: req.body.as_bytes().to_vec(),
+                                        body: req.body.to_vec(),
                                     });
                                 }
                             }

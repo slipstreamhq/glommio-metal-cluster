@@ -318,7 +318,7 @@ async fn ap_service_main(ctx: ShardContext, shared: Arc<ServiceShared>) {
                         method: String::from(req.method),
                         path: String::from(req.path),
                         raw_path: String::from(req.raw_path),
-                        body: req.body.as_bytes().to_vec(),
+                        body: req.body.to_vec(),
                     },
                 });
             },
@@ -788,7 +788,7 @@ pub unsafe fn run_uefi_service<S: MetalAsyncService>(
                                     method: String::from(req.method),
                                     path: String::from(req.path),
                                     raw_path: String::from(req.raw_path),
-                                    body: req.body.as_bytes().to_vec(),
+                                    body: req.body.to_vec(),
                                 },
                             });
                         },

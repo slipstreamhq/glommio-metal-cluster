@@ -37,7 +37,7 @@ done
 
 TARGET="x86_64-unknown-uefi"
 BIN_NAME="glommio-metal-pg-crud-node"
-EFI_BIN="$ROOT_DIR/crates/metal-node/target/$TARGET/release/${BIN_NAME}.efi"
+EFI_BIN="$ROOT_DIR/crates/metal-bins/target/$TARGET/release/${BIN_NAME}.efi"
 
 OVMF_BIOS=""
 for c in /usr/share/edk2/x64/OVMF.4m.fd /usr/share/edk2-ovmf/x64/OVMF.4m.fd /usr/share/OVMF/OVMF.fd; do
@@ -55,7 +55,7 @@ fi
 if [[ "$INNER_MODE" -eq 0 ]]; then
     if [[ "$SKIP_BUILD" -eq 0 ]]; then
         echo "==> Building ${BIN_NAME} (release, target=$TARGET, zero actor-core)..."
-        (cd "$ROOT_DIR/crates/metal-node" && cargo build --release --target "$TARGET" --bin "$BIN_NAME" --features qemu-exit)
+        (cd "$ROOT_DIR/crates/metal-bins" && cargo build --release --target "$TARGET" --bin "$BIN_NAME" --features qemu-exit)
     fi
     if [[ ! -f "$EFI_BIN" ]]; then
         echo "error: missing $EFI_BIN" >&2

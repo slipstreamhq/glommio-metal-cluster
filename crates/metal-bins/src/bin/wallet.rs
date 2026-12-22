@@ -6,7 +6,7 @@
 #![no_main]
 
 glommio_metal_node::metal_service_main!(
-    glommio_metal_node::actor_host::WalletActorMetalService,
+    glommio_metal_bins::wallet_service::WalletActorMetalService,
     glommio_metal_node::MetalNodeConfig {
         log_tag: "metal-wallet",
         ..glommio_metal_node::MetalNodeConfig::default()

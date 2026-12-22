@@ -7,7 +7,7 @@
 #![no_main]
 
 glommio_metal_node::metal_service_main!(
-    glommio_metal_node::pg::PgCrudMetalService,
+    glommio_metal_bins::pg_crud_service::PgCrudMetalService,
     glommio_metal_node::MetalNodeConfig {
         log_tag: "metal-pg-crud",
         ..glommio_metal_node::MetalNodeConfig::default()
