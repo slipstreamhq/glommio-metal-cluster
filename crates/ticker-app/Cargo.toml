@@ -10,9 +10,9 @@ description            = "Pure-Rust #![no_std], #![forbid(unsafe_code)] clustere
 
 [features]
 default = ["std"]
-std     = ["glommio-metal-cluster-core/std", "serde/std", "serde_json/std"]
+std     = ["cluster-core/std", "serde/std", "serde_json/std"]
 
 [dependencies]
-glommio-metal-cluster-core = { path = "../cluster-core", default-features = false }
+cluster-core = { git = "https://github.com/slipstreamhq/cluster-core.git", rev = "53832d1", default-features = false, features = ["partitioned"] }
 serde                      = { version = "1", default-features = false, features = ["alloc", "derive"] }
 serde_json                 = { version = "1", default-features = false, features = ["alloc"] }

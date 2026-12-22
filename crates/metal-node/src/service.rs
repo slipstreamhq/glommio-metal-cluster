@@ -26,7 +26,7 @@ use glommio_cluster_inspect::{
     ClusterInspectSnapshot, PROMETHEUS_CONTENT_TYPE, RaftInspectState, SwimMemberInspect,
     format_prometheus_metrics,
 };
-use glommio_metal_cluster_core::ClusterBootConfig;
+use cluster_core::ClusterBootConfig;
 use glommio_metal_hal::uefi_abi::{Handle, Status, SystemTable};
 use glommio_metal_net::{
     ConnTimeoutConfig, HttpDeferredToken, HttpServerConfig, MetalAwsTokenRefresher,

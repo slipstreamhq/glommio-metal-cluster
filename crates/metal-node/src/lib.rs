@@ -55,10 +55,11 @@ use core::{
 };
 
 use glommio_cluster_inspect::NvmeInspect;
-pub use glommio_metal_cluster_core::{
+pub use cluster_core::{
     AppContext, AppOutcome, AppRequest, AppResponse, ClusterAction, ClusterBootConfig,
-    ClusterEngine, KeyRoute, KvApp, KvPartition, LocalShardEngine, MetalApp, NodeRuntimeInfo,
-    PartitionHandle, PartitionState, ShardEffect, ShardTopologySnapshot, SimAppCluster,
+    ClusterEngine, ClusterPolicy, ClusterProfile, KeyRoute, KvApp, KvPartition, LocalShardEngine,
+    MetalApp, NodeRuntimeInfo, PartitionHandle, PartitionState, PartitionedApp, ShardEffect,
+    ShardTopologySnapshot, SimAppCluster,
 };
 pub use glommio_metal_drivers::IoTopologyPolicy;
 use glommio_metal_drivers::{
@@ -1159,8 +1160,8 @@ pub unsafe fn run_uefi_app<A: MetalApp>(
 ) -> Status {
     let tag = node_cfg.log_tag;
     let steer_cfg = RssSteerConfig::default_client_steering().with_extra_udp_ports([
-        glommio_metal_cluster_core::DEFAULT_SWIM_PORT,
-        glommio_metal_cluster_core::DEFAULT_RAFT_PORT,
+        cluster_core::DEFAULT_SWIM_PORT,
+        cluster_core::DEFAULT_RAFT_PORT,
         0,
         0,
     ]);
@@ -1367,7 +1368,7 @@ pub unsafe fn run_uefi_app<A: MetalApp>(
             .with_local_shards(local_shards);
 
             let initial_topo = Arc::new(engine.export_shard_topology());
-            let mut last_broadcast_topo_gen = engine.topology_gen();
+            let mut last_broadcast_topo_gen = engine.control().topology_gen();
             let init_rt = build_node_runtime_info(
                 app.service_name(),
                 arch_label,
@@ -1545,7 +1546,11 @@ pub unsafe fn run_uefi_app<A: MetalApp>(
                     if let SocketAddr::V4(v4) = from {
                         arp_guard.note_peer_alive(v4.ip().octets());
                     }
-                    pending_actions.extend(engine.on_swim_udp(from, &raw, now_ns));
+                    if raw.len() >= 5 && (raw[4] == 20 || raw[4] == 21) {
+                        pending_actions.extend(engine.on_handoff_packet(from, &raw, now_ns));
+                    } else {
+                        pending_actions.extend(engine.on_swim_udp(from, &raw, now_ns));
+                    }
                 }
                 for (from, raw) in raft_rx_batch.drain(..) {
                     if let SocketAddr::V4(v4) = from {
@@ -1724,7 +1729,7 @@ pub unsafe fn run_uefi_app<A: MetalApp>(
                                 tablet_id,
                                 key,
                                 etag,
-                                snapshot_bytes.as_deref(),
+                                snapshot_bytes,
                                 latency_ms,
                                 ok,
                                 error,
@@ -1776,8 +1781,8 @@ pub unsafe fn run_uefi_app<A: MetalApp>(
                 );
 
                 // Broadcast updated topology snapshot to AP RSS shards whenever topology_gen advances.
-                if local_shards > 1 && engine.topology_gen() != last_broadcast_topo_gen {
-                    last_broadcast_topo_gen = engine.topology_gen();
+                if local_shards > 1 && engine.control().topology_gen() != last_broadcast_topo_gen {
+                    last_broadcast_topo_gen = engine.control().topology_gen();
                     let snap = Arc::new(engine.export_shard_topology());
                     for q in 1..local_shards {
                         if let Some(tx) = bsp_shared.shard_txs.get(q) {
@@ -2188,7 +2193,8 @@ fn dispatch_actions<P: PartitionState>(
             } => {
                 wal.persist_tablet_wal(tablet_id, lsn, &payload, now().as_nanos());
             }
-            ClusterAction::SendSwimUdp { to, payload } => {
+            ClusterAction::SendSwimUdp { to, payload }
+            | ClusterAction::SendHandoff { to, payload } => {
                 if let Some(ep) = to_smol_endpoint(to) {
                     let mut st = net.borrow_mut();
                     arp_guard.send_isolated(

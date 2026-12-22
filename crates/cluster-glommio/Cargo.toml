@@ -6,18 +6,18 @@ rust-version.workspace = true
 license.workspace      = true
 authors.workspace      = true
 repository.workspace   = true
-description            = "Linux io_uring Glommio host driver for glommio-metal-cluster-core, running any MetalApp unchanged with zero Tokio dependencies over Glommio UDP/TCP, journal-core WAL, and s3-core."
+description            = "Linux io_uring Glommio multi-transport host driver for cluster-core (UDP + 1-port TCP priority mux), running any PartitionedApp/MetalApp unchanged with zero Tokio dependencies."
 keywords               = ["glommio", "io-uring", "raft", "swim", "cluster"]
 categories             = ["asynchronous", "network-programming"]
 
 [dependencies]
-futures-lite               = "2"
-glommio                    = { git = "https://github.com/glommio/glommio.git", rev = "689063b8" }
-glommio-cluster-inspect    = { git = "https://github.com/slipstreamhq/cluster-inspect.git", rev = "57ba523" }
-glommio-metal-cluster-core = { path = "../cluster-core" }
+cluster-core            = { git = "https://github.com/slipstreamhq/cluster-core.git", rev = "53832d1", features = ["std", "partitioned"] }
+futures-lite            = "2"
+glommio                 = { git = "https://github.com/glommio/glommio.git", rev = "689063b8" }
+glommio-cluster-inspect = { git = "https://github.com/slipstreamhq/cluster-inspect.git", rev = "57ba523" }
 http1-core                 = { git = "https://github.com/slipstreamhq/http1-core.git", rev = "1a699c6" }
 journal-core               = { git = "https://github.com/slipstreamhq/journal-core.git", rev = "1a9ab33" }
-s3-core                    = { git = "https://github.com/slipstreamhq/s3-core.git", rev = "e84f430" }
+s3-core                    = { git = "https://github.com/slipstreamhq/s3-core.git", rev = "51f179b" }
 
 [dev-dependencies]
 glommio-metal-ticker-app = { path = "../ticker-app" }

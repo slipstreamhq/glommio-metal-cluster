@@ -20,7 +20,7 @@ extern crate std;
 
 use alloc::{collections::BTreeMap, format, string::String, vec::Vec};
 
-use glommio_metal_cluster_core::{
+use cluster_core::{
     AppContext, AppOutcome, AppRequest, AppResponse, KeyRoute, MetalApp, PartitionState,
 };
 use serde::Serialize;
@@ -453,7 +453,7 @@ setInterval(refresh, 1000);
 
 #[cfg(test)]
 mod tests {
-    use glommio_metal_cluster_core::SimAppCluster;
+    use cluster_core::SimAppCluster;
 
     use super::*;
 

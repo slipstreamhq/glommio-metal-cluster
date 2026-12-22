@@ -13,7 +13,7 @@ use core::{
     time::Duration,
 };
 
-use glommio_metal_cluster_core::{ClusterBootConfig, ShardTopologySnapshot};
+use cluster_core::{ClusterBootConfig, ShardTopologySnapshot};
 use glommio_metal_net::{HttpDeferredToken, MetalNetStack};
 use glommio_metal_runtime::MetalReceiver;
 

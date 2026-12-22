@@ -12,11 +12,11 @@ use std::{
     time::{Duration, Instant},
 };
 
+use cluster_core::{ClusterBootConfig, ClusterProfile, KvApp, SeedPeer};
 use glommio_cluster_glommio::{
-    GlommioClusterNodeHandle, GlommioHostConfig, spawn_glommio_cluster_node,
+    GlommioClusterNodeHandle, GlommioHostConfig, GlommioTransportKind, spawn_glommio_cluster_node,
 };
 use glommio_cluster_inspect::{AdminConfig, ClusterInspectSnapshot};
-use glommio_metal_cluster_core::{ClusterBootConfig, KvApp, SeedPeer};
 use glommio_metal_ticker_app::{TOP_TEN_SYMBOLS, TickerApp};
 use http1_core::{
     Http1ResponseDecoder, ParsedUrl, encode_request_head, find_header_end, parse_content_length,
@@ -587,6 +587,159 @@ fn glommio_three_node_ipv6_ticker_app_unchanged() {
         );
     }
 
+    for (_, h) in nodes {
+        h.shutdown();
+    }
+}
+
+fn pick_free_tcp_port(ip: IpAddr) -> u16 {
+    TcpListener::bind(SocketAddr::new(ip, 0))
+        .expect("bind ephemeral tcp")
+        .local_addr()
+        .expect("local_addr")
+        .port()
+}
+
+#[test]
+fn glommio_fail_closed_policy_and_live_ipv6_1port_tcp_mux_p2p_zero_udp_zero_s3() {
+    // 1. Fail-closed: ZeroTrustMtls rejects plaintext TcpMux and Udp before starting io_uring.
+    let zt_boot = ClusterBootConfig {
+        node_id: Some(1),
+        policy: ClusterProfile::ZeroTrustMtls.into_policy(),
+        ..Default::default()
+    };
+    let err = spawn_glommio_cluster_node(
+        || KvApp,
+        GlommioHostConfig::new(zt_boot, IpAddr::V4(Ipv4Addr::LOCALHOST))
+            .with_transport(GlommioTransportKind::TcpMux),
+    )
+    .expect_err("ZeroTrustMtls must reject plaintext Glommio TcpMux");
+    assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+
+    // 2. Live 3-node IPv6 AirGappedOnPrem (1-port TCP Mux, ZERO UDP, ZERO S3!) + 4th node P2P handoff.
+    let ip = IpAddr::V6(Ipv6Addr::LOCALHOST);
+    let p1 = pick_free_tcp_port(ip);
+    let p2 = pick_free_tcp_port(ip);
+    let p3 = pick_free_tcp_port(ip);
+    let p4 = pick_free_tcp_port(ip);
+
+    let seeds = vec![
+        SeedPeer {
+            node_id: 1,
+            swim_addr: SocketAddr::new(ip, p1),
+        },
+        SeedPeer {
+            node_id: 2,
+            swim_addr: SocketAddr::new(ip, p2),
+        },
+        SeedPeer {
+            node_id: 3,
+            swim_addr: SocketAddr::new(ip, p3),
+        },
+    ];
+
+    let mut nodes: BTreeMap<u32, GlommioClusterNodeHandle> = BTreeMap::new();
+    for (id, port) in [(1u32, p1), (2, p2), (3, p3)] {
+        let mut policy = ClusterProfile::AirGappedOnPrem.into_policy();
+        policy.topology.quarantine_grace = Duration::from_millis(800);
+        let boot = ClusterBootConfig {
+            cluster_name: String::from("glommio-airgapped-v6"),
+            node_id: Some(id),
+            az: format!("az-{id}"),
+            num_tablets: 12,
+            swim_port: port,
+            raft_port: port,
+            mux_port: Some(port),
+            app_port: 0,
+            initial_voters: vec![1, 2, 3],
+            quarantine_grace: Duration::from_millis(800),
+            admin: AdminConfig::dedicated(0, "/_glommio"),
+            seeds: seeds.clone(),
+            policy,
+            ..Default::default()
+        };
+        let h = spawn_glommio_cluster_node(
+            || KvApp,
+            GlommioHostConfig::new(boot, ip)
+                .with_transport(GlommioTransportKind::TcpMux)
+                .with_node_epoch(1),
+        )
+        .expect("spawn glommio tcp-mux node");
+        assert!(!h.transport_capabilities().uses_udp);
+        assert!(h.transport_capabilities().single_port_mux);
+        nodes.insert(id, h);
+    }
+
+    let admin1 = nodes[&1].admin_addr().expect("admin1");
+    let app1 = nodes[&1].app_addr();
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            let Some(snap) = poll_inspect(admin1) else {
+                return false;
+            };
+            snap.raft.leader_id.is_some()
+                && snap.members.len() == 3
+                && snap.members.iter().all(|m| m.status == "Alive")
+        }),
+        "3-node IPv6 Glommio 1-port TCP Mux cluster did not converge"
+    );
+
+    for i in 0..16 {
+        let path = format!("/kv/airgap-{i}");
+        let val = format!("io-uring-p2p-{i:03}");
+        let (st, _) = http_call(app1, "PUT", &path, val.as_bytes()).expect("PUT");
+        assert_eq!(st, 200);
+    }
+
+    // Boot 4th learner node and verify direct P2P chunked handoff over 1-port TCP Mux (ZERO S3!).
+    let mut policy4 = ClusterProfile::AirGappedOnPrem.into_policy();
+    policy4.topology.quarantine_grace = Duration::from_millis(800);
+    let boot4 = ClusterBootConfig {
+        cluster_name: String::from("glommio-airgapped-v6"),
+        node_id: Some(4),
+        az: String::from("az-1"),
+        num_tablets: 12,
+        swim_port: p4,
+        raft_port: p4,
+        mux_port: Some(p4),
+        app_port: 0,
+        initial_voters: vec![1, 2, 3],
+        quarantine_grace: Duration::from_millis(800),
+        admin: AdminConfig::dedicated(0, "/_glommio"),
+        seeds,
+        policy: policy4,
+        ..Default::default()
+    };
+    let node4 = spawn_glommio_cluster_node(
+        || KvApp,
+        GlommioHostConfig::new(boot4, ip)
+            .with_transport(GlommioTransportKind::TcpMux)
+            .with_node_epoch(1),
+    )
+    .expect("spawn 4th glommio tcp-mux node");
+    let admin4 = node4.admin_addr().expect("admin4");
+    let app4 = node4.app_addr();
+
+    assert!(
+        wait_until(Duration::from_secs(14), || {
+            let Some(snap) = poll_inspect(admin4) else {
+                return false;
+            };
+            let owned = snap.tablets.iter().filter(|t| t.owner_node == 4).count();
+            snap.raft.is_voter && owned >= 2 && snap.tablets.iter().all(|t| t.state == "Active")
+        }),
+        "node-4 did not finish Glommio 1-port TCP Mux P2P tablet migration"
+    );
+
+    for i in 0..16 {
+        let path = format!("/kv/airgap-{i}");
+        let val = format!("io-uring-p2p-{i:03}");
+        let (st, body) = http_call(app4, "GET", &path, &[]).expect("GET via node-4");
+        assert_eq!(st, 200);
+        assert_eq!(body, val.as_bytes());
+    }
+
+    node4.shutdown();
     for (_, h) in nodes {
         h.shutdown();
     }
