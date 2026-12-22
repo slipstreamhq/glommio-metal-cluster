@@ -954,7 +954,9 @@ fn execute_write_batch(shared: &Arc<RwLock<ObserverState>>) -> String {
             .filter(|n| n.online)
             .filter_map(|n| {
                 let s = n.snapshot.as_ref()?;
-                let host = extract_url_host(&n.admin_url).unwrap_or(&s.ipv4);
+                let host = extract_url_host(&n.admin_url)
+                    .map(String::from)
+                    .unwrap_or_else(|| format_url_host(&s.ipv4));
                 Some((n.node_id, format!("http://{host}:{}", s.app_port)))
             })
             .collect()
@@ -1001,7 +1003,9 @@ fn execute_cluster_checkpoint(shared: &Arc<RwLock<ObserverState>>) -> String {
             .filter(|n| n.online)
             .filter_map(|n| {
                 let s = n.snapshot.as_ref()?;
-                let host = extract_url_host(&n.admin_url).unwrap_or(&s.ipv4);
+                let host = extract_url_host(&n.admin_url)
+                    .map(String::from)
+                    .unwrap_or_else(|| format_url_host(&s.ipv4));
                 Some(format!("http://{host}:{}/checkpoint", s.app_port))
             })
             .collect()
@@ -1065,14 +1069,25 @@ fn strip_base_path<'a>(base_path: &str, path: &'a str) -> BasePathMatch<'a> {
     BasePathMatch::NotFound
 }
 
+fn format_url_host(host: &str) -> String {
+    if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host.to_owned()
+    }
+}
+
 fn extract_url_host(url: &str) -> Option<&str> {
     let rest = url
         .strip_prefix("http://")
         .or_else(|| url.strip_prefix("https://"))?;
     let authority = rest.split('/').next()?;
-    let host = authority
-        .rsplit_once(':')
-        .map_or(authority, |(h, _)| h);
+    let host = if authority.starts_with('[') {
+        let end = authority.find(']')?;
+        &authority[..=end]
+    } else {
+        authority.rsplit_once(':').map_or(authority, |(h, _)| h)
+    };
     (!host.is_empty()).then_some(host)
 }
 
@@ -1088,10 +1103,18 @@ fn rewrite_url_host(url: &str, new_host: &str) -> String {
         Some(idx) => (&rest[..idx], &rest[idx..]),
         None => (rest, ""),
     };
-    if let Some((_, port)) = authority.rsplit_once(':') {
-        format!("{scheme}{new_host}:{port}{tail}")
+    let port = if authority.starts_with('[') {
+        authority
+            .find(']')
+            .and_then(|end| authority[end + 1..].strip_prefix(':'))
     } else {
-        format!("{scheme}{new_host}{tail}")
+        authority.rsplit_once(':').map(|(_, p)| p)
+    };
+    let formatted_host = format_url_host(new_host);
+    if let Some(port) = port {
+        format!("{scheme}{formatted_host}:{port}{tail}")
+    } else {
+        format!("{scheme}{formatted_host}{tail}")
     }
 }
 
@@ -1222,6 +1245,11 @@ mod tests {
         assert_eq!(
             rewrite_url_host("http://172.31.28.245:9644/_glommio", "13.48.10.20"),
             "http://13.48.10.20:9644/_glommio"
+        );
+        assert_eq!(extract_url_host("http://[::1]:9644/_glommio"), Some("[::1]"));
+        assert_eq!(
+            rewrite_url_host("http://[fd00::11]:9644/_glommio", "::1"),
+            "http://[::1]:9644/_glommio"
         );
     }
 

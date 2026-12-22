@@ -9,7 +9,7 @@
 
 use alloc::{collections::BTreeMap, format, string::String, vec, vec::Vec};
 use core::{
-    net::{Ipv4Addr, SocketAddr, SocketAddrV4},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     time::Duration,
 };
 
@@ -23,7 +23,9 @@ use crate::{
 };
 
 struct SimNode<A: MetalApp> {
-    ip: Ipv4Addr,
+    ip: IpAddr,
+    swim_port: u16,
+    raft_port: u16,
     app: A,
     engine: ClusterEngine<A::Partition>,
 }
@@ -61,13 +63,17 @@ impl<A: MetalApp> SimAppCluster<A> {
             num_tablets: sim.num_tablets,
             ..Default::default()
         };
-        let ip = Ipv4Addr::new(10, 0, 42, 11);
+        let ip = IpAddr::V4(Ipv4Addr::new(10, 0, 42, 11));
+        let swim_port = cfg.swim_port;
+        let raft_port = cfg.raft_port;
         let engine = ClusterEngine::new(cfg, ip, 1, None, sim.now_ns);
         let nid = engine.node_id();
         sim.nodes.insert(
             nid,
             SimNode {
                 ip,
+                swim_port,
+                raft_port,
                 app: A::default(),
                 engine,
             },
@@ -98,22 +104,87 @@ impl<A: MetalApp> SimAppCluster<A> {
         sim
     }
 
+    /// Boots a 3-node IPv6 cluster (`fd00::11`, `fd00::12`, `fd00::13`) with
+    /// simulated S3 enabled and steps until a Raft leader is elected.
+    #[must_use]
+    pub fn three_node_ipv6() -> Self {
+        let mut sim = Self::new(16);
+        let seeds: Vec<SeedPeer> = (1..=3u32)
+            .map(|id| SeedPeer {
+                node_id: id,
+                swim_addr: SocketAddr::new(
+                    IpAddr::V6(Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 0x10 + id as u16)),
+                    7946,
+                ),
+            })
+            .collect();
+        for id in 1..=3u32 {
+            let ip = IpAddr::V6(Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 0x10 + id as u16));
+            let cfg = ClusterBootConfig {
+                cluster_name: String::from("sim-v6-cluster"),
+                node_id: Some(id),
+                az: format!("sim-v6-az-{}", ((id - 1) % 3) + 1),
+                num_tablets: sim.num_tablets,
+                initial_voters: vec![1, 2, 3],
+                quarantine_grace: Duration::from_millis(800),
+                s3_checkpoint_interval: Duration::from_millis(400),
+                s3_endpoint: String::from("http://[::1]:9000"),
+                s3_bucket: String::from("sim-bucket"),
+                admin: AdminConfig::dedicated(9644, "/_glommio"),
+                seeds: seeds.clone(),
+                ..Default::default()
+            };
+            sim.add_node_with_config(cfg, ip, 1);
+        }
+        for _ in 0..120 {
+            sim.step(20);
+            if sim.leader_id().is_some() {
+                break;
+            }
+        }
+        sim
+    }
+
     fn seed_peers() -> Vec<SeedPeer> {
         (1..=3u32)
             .map(|id| SeedPeer {
                 node_id: id,
-                swim_addr: SocketAddr::V4(SocketAddrV4::new(
-                    Ipv4Addr::new(10, 0, 42, 10 + id as u8),
+                swim_addr: SocketAddr::new(
+                    IpAddr::V4(Ipv4Addr::new(10, 0, 42, 10 + id as u8)),
                     7946,
-                )),
+                ),
             })
             .collect()
+    }
+
+    /// Boots a node with an explicit [`ClusterBootConfig`], local [`IpAddr`]
+    /// (IPv4 or IPv6), and monotonic `epoch`.
+    pub fn add_node_with_config(
+        &mut self,
+        cfg: ClusterBootConfig,
+        local_ip: IpAddr,
+        epoch: u64,
+    ) {
+        let swim_port = cfg.swim_port;
+        let raft_port = cfg.raft_port;
+        let engine = ClusterEngine::new(cfg, local_ip, epoch, None, self.now_ns);
+        let node_id = engine.node_id();
+        self.nodes.insert(
+            node_id,
+            SimNode {
+                ip: local_ip,
+                swim_port,
+                raft_port,
+                app: A::default(),
+                engine,
+            },
+        );
     }
 
     /// Boots node `node_id` with `initial_voters` (`vec![1, 2, 3]` for learners
     /// `node_id >= 4`).
     pub fn add_node(&mut self, node_id: u32, epoch: u64, initial_voters: Vec<u32>) {
-        let ip = Ipv4Addr::new(10, 0, 42, 10 + node_id as u8);
+        let ip = IpAddr::V4(Ipv4Addr::new(10, 0, 42, 10 + node_id as u8));
         let cfg = ClusterBootConfig {
             cluster_name: String::from("sim-cluster"),
             node_id: Some(node_id),
@@ -128,15 +199,7 @@ impl<A: MetalApp> SimAppCluster<A> {
             seeds: Self::seed_peers(),
             ..Default::default()
         };
-        let engine = ClusterEngine::new(cfg, ip, epoch, None, self.now_ns);
-        self.nodes.insert(
-            node_id,
-            SimNode {
-                ip,
-                app: A::default(),
-                engine,
-            },
-        );
+        self.add_node_with_config(cfg, ip, epoch);
     }
 
     /// Hard-kills (`SIGKILL`) `node_id`.
@@ -235,10 +298,16 @@ impl<A: MetalApp> SimAppCluster<A> {
         self.s3_objects.len()
     }
 
-    fn node_by_ip(&self, ip: Ipv4Addr) -> Option<u32> {
+    fn node_by_swim_addr(&self, addr: SocketAddr) -> Option<u32> {
         self.nodes
             .iter()
-            .find_map(|(&id, n)| (n.ip == ip).then_some(id))
+            .find_map(|(&id, n)| (n.ip == addr.ip() && n.swim_port == addr.port()).then_some(id))
+    }
+
+    fn node_by_raft_addr(&self, addr: SocketAddr) -> Option<u32> {
+        self.nodes
+            .iter()
+            .find_map(|(&id, n)| (n.ip == addr.ip() && n.raft_port == addr.port()).then_some(id))
     }
 
     fn drain_actions(&mut self, mut queue: Vec<(u32, ClusterAction)>) {
@@ -247,27 +316,29 @@ impl<A: MetalApp> SimAppCluster<A> {
             rounds += 1;
             let batch = core::mem::take(&mut queue);
             for (src_id, act) in batch {
-                let Some(src_ip) = self.nodes.get(&src_id).map(|n| n.ip) else {
+                let Some((src_ip, src_swim_port, src_raft_port)) = self
+                    .nodes
+                    .get(&src_id)
+                    .map(|n| (n.ip, n.swim_port, n.raft_port))
+                else {
                     continue;
                 };
                 match act {
                     ClusterAction::SendSwimUdp { to, payload } => {
-                        let SocketAddr::V4(v4) = to else { continue };
-                        if let Some(dst_id) = self.node_by_ip(*v4.ip())
+                        if let Some(dst_id) = self.node_by_swim_addr(to)
                             && let Some(dst) = self.nodes.get_mut(&dst_id)
                         {
-                            let from = SocketAddr::V4(SocketAddrV4::new(src_ip, 7946));
+                            let from = SocketAddr::new(src_ip, src_swim_port);
                             for next in dst.engine.on_swim_udp(from, &payload, self.now_ns) {
                                 queue.push((dst_id, next));
                             }
                         }
                     }
                     ClusterAction::SendRaftUdp { to, payload } => {
-                        let SocketAddr::V4(v4) = to else { continue };
-                        if let Some(dst_id) = self.node_by_ip(*v4.ip())
+                        if let Some(dst_id) = self.node_by_raft_addr(to)
                             && let Some(dst) = self.nodes.get_mut(&dst_id)
                         {
-                            let from = SocketAddr::V4(SocketAddrV4::new(src_ip, 7947));
+                            let from = SocketAddr::new(src_ip, src_raft_port);
                             for next in dst.engine.on_raft_udp(from, &payload, self.now_ns) {
                                 queue.push((dst_id, next));
                             }

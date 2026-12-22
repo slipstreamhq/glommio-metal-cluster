@@ -9,7 +9,7 @@
 use alloc::{string::String, vec::Vec};
 use core::{
     fmt,
-    net::{Ipv4Addr, SocketAddr},
+    net::{IpAddr, SocketAddr},
 };
 
 pub use http1_core::HttpResponse as AppResponse;
@@ -383,10 +383,10 @@ impl<'a, P: PartitionState> AppContext<'a, P> {
         }
     }
 
-    /// Local IPv4 address.
+    /// Local IP address (IPv4 or IPv6).
     #[inline]
     #[must_use]
-    pub fn local_ip(&self) -> Ipv4Addr {
+    pub fn local_ip(&self) -> IpAddr {
         match &self.backend {
             AppContextBackend::Engine { engine, .. } => engine.local_ip(),
             AppContextBackend::Shard { shard, .. } => shard.topology().local_ip,

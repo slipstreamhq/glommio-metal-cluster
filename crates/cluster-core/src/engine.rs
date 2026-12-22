@@ -11,7 +11,7 @@ use alloc::{
     vec::Vec,
 };
 use core::{
-    net::{Ipv4Addr, SocketAddr, SocketAddrV4},
+    net::{IpAddr, SocketAddr},
     time::Duration,
 };
 
@@ -52,6 +52,12 @@ const DRAIN_RETRY_INTERVAL_NS: u64 = 1_500_000_000;
 /// rendering [`ClusterInspectSnapshot`] or Prometheus `/metrics`.
 #[derive(Clone, Debug, Default)]
 pub struct NodeRuntimeInfo {
+    /// Host runtime identifier (`"glommio-metal"`, `"glommio"`, `"tokio"`, etc.).
+    /// Defaults to `"glommio-metal"` when empty.
+    pub runtime: String,
+    /// Hosted service name (for example [`MetalApp::service_name`]).
+    /// Defaults to `"glommio-metal-cluster"` when empty.
+    pub service_name: String,
     /// CPU architecture label (`"x86_64"`, `"aarch64"`, `"sim"`).
     pub arch: String,
     /// NIC driver label (`"aws-ena"`, `"virtio-net"`, `"sim"`).
@@ -217,7 +223,7 @@ pub struct ClusterEngine<P: PartitionState = KvPartition> {
     config: ClusterBootConfig,
     node_id: u32,
     node_epoch: u64,
-    local_ip: Ipv4Addr,
+    local_ip: IpAddr,
     local_meta: PeerMeta,
     swim: SwimMembership<u32, PeerMeta>,
     raft: RaftNode<TopologyRaftSm, u32>,
@@ -260,7 +266,7 @@ impl<P: PartitionState> ClusterEngine<P> {
     #[must_use]
     pub fn new(
         config: ClusterBootConfig,
-        local_ip: Ipv4Addr,
+        local_ip: IpAddr,
         node_epoch: u64,
         persisted_raft_bytes: Option<&[u8]>,
         now_ns: u64,
@@ -273,7 +279,7 @@ impl<P: PartitionState> ClusterEngine<P> {
             admin_port,
             app_port: config.app_port,
         };
-        let swim_addr = SocketAddr::V4(SocketAddrV4::new(local_ip, config.swim_port));
+        let swim_addr = SocketAddr::new(local_ip, config.swim_port);
 
         let swim_cfg = SwimConfig {
             probe_interval: Duration::from_millis(200),
@@ -298,14 +304,26 @@ impl<P: PartitionState> ClusterEngine<P> {
         let mut peer_metas = BTreeMap::new();
 
         for seed in &config.seeds {
-            if seed.node_id == node_id {
+            if seed.node_id == node_id
+                || (seed.swim_addr.ip() == local_ip && seed.swim_addr.port() == config.swim_port)
+            {
                 continue;
             }
+            let same_ip_diff_port =
+                seed.swim_addr.ip() == local_ip && seed.swim_addr.port() != config.swim_port;
             let meta = PeerMeta {
                 num_shards: 1,
-                raft_port: config.raft_port,
-                admin_port,
-                app_port: config.app_port,
+                raft_port: if same_ip_diff_port {
+                    0
+                } else {
+                    config.raft_port
+                },
+                admin_port: if same_ip_diff_port { 0 } else { admin_port },
+                app_port: if same_ip_diff_port {
+                    0
+                } else {
+                    config.app_port
+                },
             };
             let _ = swim.observe_peer(
                 seed.node_id,
@@ -315,10 +333,10 @@ impl<P: PartitionState> ClusterEngine<P> {
                 SwimInstant::from_nanos(now_ns),
             );
             peer_swim_addrs.insert(seed.node_id, seed.swim_addr);
-            if let SocketAddr::V4(v4) = seed.swim_addr {
+            if !same_ip_diff_port {
                 peer_raft_addrs.insert(
                     seed.node_id,
-                    SocketAddr::V4(SocketAddrV4::new(*v4.ip(), config.raft_port)),
+                    SocketAddr::new(seed.swim_addr.ip(), config.raft_port),
                 );
             }
             peer_metas.insert(seed.node_id, meta);
@@ -516,7 +534,7 @@ impl<P: PartitionState> ClusterEngine<P> {
         let mut peer_http_addrs = BTreeMap::new();
         peer_http_addrs.insert(
             self.node_id,
-            SocketAddr::V4(SocketAddrV4::new(self.local_ip, self.config.app_port)),
+            SocketAddr::new(self.local_ip, self.config.app_port),
         );
         for &pid in self.peer_swim_addrs.keys() {
             if let Some(addr) = self.peer_http_addr(pid) {
@@ -642,10 +660,10 @@ impl<P: PartitionState> ClusterEngine<P> {
         &mut self.store
     }
 
-    /// Local IPv4 address bound by this node.
+    /// Local IP address bound by this node (IPv4 or IPv6).
     #[inline]
     #[must_use]
-    pub const fn local_ip(&self) -> Ipv4Addr {
+    pub const fn local_ip(&self) -> IpAddr {
         self.local_ip
     }
 
@@ -660,10 +678,7 @@ impl<P: PartitionState> ClusterEngine<P> {
     #[must_use]
     pub fn peer_http_addr(&self, node_id: u32) -> Option<SocketAddr> {
         if node_id == self.node_id {
-            return Some(SocketAddr::V4(SocketAddrV4::new(
-                self.local_ip,
-                self.config.app_port,
-            )));
+            return Some(SocketAddr::new(self.local_ip, self.config.app_port));
         }
         let swim_addr = self.peer_swim_addrs.get(&node_id).copied()?;
         let app_port = self
@@ -676,10 +691,7 @@ impl<P: PartitionState> ClusterEngine<P> {
                     self.config.app_port
                 }
             });
-        match swim_addr {
-            SocketAddr::V4(v4) => Some(SocketAddr::V4(SocketAddrV4::new(*v4.ip(), app_port))),
-            SocketAddr::V6(_) => None,
-        }
+        Some(SocketAddr::new(swim_addr.ip(), app_port))
     }
 
     /// Dispatches an incoming application-plane HTTP request through `app`,
@@ -1365,7 +1377,7 @@ impl<P: PartitionState> ClusterEngine<P> {
             node_epoch: local.node_epoch,
             swim_addr: format!("{}", local.addr),
             admin_base_url: if admin_port > 0 {
-                Some(format!("http://{}:{}", self.local_ip, admin_port))
+                Some(format!("http://{}", SocketAddr::new(self.local_ip, admin_port)))
             } else {
                 None
             },
@@ -1375,12 +1387,11 @@ impl<P: PartitionState> ClusterEngine<P> {
             phi: None,
         });
         for m in self.swim.members() {
-            let ip_str = match m.addr {
-                SocketAddr::V4(v4) => format!("{}", v4.ip()),
-                SocketAddr::V6(v6) => format!("[{}]", v6.ip()),
-            };
             let admin_base_url = if m.meta.admin_port > 0 {
-                Some(format!("http://{ip_str}:{}", m.meta.admin_port))
+                Some(format!(
+                    "http://{}",
+                    SocketAddr::new(m.addr.ip(), m.meta.admin_port)
+                ))
             } else {
                 None
             };
@@ -1456,8 +1467,16 @@ impl<P: PartitionState> ClusterEngine<P> {
         ClusterInspectSnapshot {
             schema_version: CLUSTER_INSPECT_SCHEMA_VERSION,
             cluster_name: self.config.cluster_name.clone(),
-            runtime: String::from("glommio-metal"),
-            service_name: String::from("glommio-metal-cluster"),
+            runtime: if runtime.runtime.is_empty() {
+                String::from("glommio-metal")
+            } else {
+                runtime.runtime.clone()
+            },
+            service_name: if runtime.service_name.is_empty() {
+                String::from("glommio-metal-cluster")
+            } else {
+                runtime.service_name.clone()
+            },
             node_id: self.node_id,
             node_epoch: self.node_epoch,
             arch: runtime.arch.clone(),
@@ -1515,15 +1534,15 @@ impl<P: PartitionState> ClusterEngine<P> {
         {
             self.topology_gen = self.topology_gen.saturating_add(1);
         }
-        if let SocketAddr::V4(v4) = rec.addr {
-            let raft_port = if rec.meta.raft_port > 0 {
-                rec.meta.raft_port
-            } else {
-                self.config.raft_port
-            };
+        if rec.meta.raft_port > 0 {
             self.peer_raft_addrs.insert(
                 rec.node_id,
-                SocketAddr::V4(SocketAddrV4::new(*v4.ip(), raft_port)),
+                SocketAddr::new(rec.addr.ip(), rec.meta.raft_port),
+            );
+        } else if rec.addr.ip() != self.local_ip || rec.addr.port() == self.config.swim_port {
+            self.peer_raft_addrs.insert(
+                rec.node_id,
+                SocketAddr::new(rec.addr.ip(), self.config.raft_port),
             );
         }
     }
@@ -1785,17 +1804,17 @@ impl<P: PartitionState> ClusterEngine<P> {
                     if self.peer_swim_addrs.insert(node_id, addr) != Some(addr) {
                         self.topology_gen = self.topology_gen.saturating_add(1);
                     }
-                    if let SocketAddr::V4(v4) = addr {
-                        let raft_port = self
-                            .peer_metas
-                            .get(&node_id)
-                            .map(|m| m.raft_port)
-                            .filter(|&p| p > 0)
-                            .unwrap_or(self.config.raft_port);
-                        self.peer_raft_addrs.insert(
-                            node_id,
-                            SocketAddr::V4(SocketAddrV4::new(*v4.ip(), raft_port)),
-                        );
+                    let known_raft_port = self
+                        .peer_metas
+                        .get(&node_id)
+                        .map(|m| m.raft_port)
+                        .filter(|&p| p > 0);
+                    if let Some(raft_port) = known_raft_port {
+                        self.peer_raft_addrs
+                            .insert(node_id, SocketAddr::new(addr.ip(), raft_port));
+                    } else if addr.ip() != self.local_ip || addr.port() == self.config.swim_port {
+                        self.peer_raft_addrs
+                            .insert(node_id, SocketAddr::new(addr.ip(), self.config.raft_port));
                     }
                 }
                 SwimAction::QuarantinePeer {

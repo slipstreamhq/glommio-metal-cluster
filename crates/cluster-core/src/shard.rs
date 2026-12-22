@@ -14,7 +14,7 @@ use alloc::{
     string::String,
     vec::Vec,
 };
-use core::net::{Ipv4Addr, SocketAddr};
+use core::net::{IpAddr, SocketAddr};
 
 use tablet_topology::{TabletId, TabletOwner, TabletTable};
 
@@ -55,8 +55,8 @@ pub struct ShardTopologySnapshot {
     pub node_id: u32,
     /// Local availability zone label.
     pub az: String,
-    /// Local IPv4 address bound by this node.
-    pub local_ip: Ipv4Addr,
+    /// Local IP address bound by this node (IPv4 or IPv6).
+    pub local_ip: IpAddr,
     /// Current Raft role string (`"Leader"`, `"Candidate"`, `"Follower"`).
     pub raft_role: &'static str,
     /// `true` if this node is currently the Raft leader.

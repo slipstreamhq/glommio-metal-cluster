@@ -47,7 +47,7 @@ use alloc::{collections::BTreeMap, format, rc::Rc, string::String, sync::Arc, ve
 use core::{
     cell::{Cell, RefCell},
     fmt::Write as _,
-    net::{Ipv4Addr, SocketAddr, SocketAddrV4},
+    net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4},
     panic::PanicInfo,
     sync::atomic::{AtomicBool, Ordering},
     time::Duration,
@@ -1321,7 +1321,7 @@ pub unsafe fn run_uefi_app<A: MetalApp>(
             let mut app = A::default();
             let mut engine: ClusterEngine<A::Partition> = ClusterEngine::new(
                 cfg.clone(),
-                local_ip,
+                IpAddr::V4(local_ip),
                 node_epoch,
                 recovered_raft.as_deref(),
                 now().as_nanos(),
@@ -1331,6 +1331,7 @@ pub unsafe fn run_uefi_app<A: MetalApp>(
             let initial_topo = Arc::new(engine.export_shard_topology());
             let mut last_broadcast_topo_gen = engine.topology_gen();
             let init_rt = build_node_runtime_info(
+                app.service_name(),
                 arch_label,
                 &nic_driver,
                 now().as_nanos() / 1_000_000,
@@ -1764,6 +1765,7 @@ pub unsafe fn run_uefi_app<A: MetalApp>(
                     );
                 }
                 let runtime_info = build_node_runtime_info(
+                    app.service_name(),
                     arch_label,
                     &nic_driver,
                     uptime_ms,
@@ -2036,6 +2038,7 @@ pub unsafe fn run_uefi_app<A: MetalApp>(
 
 #[allow(clippy::too_many_arguments)]
 fn build_node_runtime_info(
+    service_name: &str,
     arch_label: &str,
     nic_driver: &str,
     uptime_ms: u64,
@@ -2071,6 +2074,8 @@ fn build_node_runtime_info(
         nvme.max_fua_us = nvme.max_fua_us.max(st.max_fua_us.load(Ordering::Relaxed));
     }
     NodeRuntimeInfo {
+        runtime: String::from("glommio-metal"),
+        service_name: String::from(service_name),
         arch: String::from(arch_label),
         nic_driver: String::from(nic_driver),
         uptime_ms,

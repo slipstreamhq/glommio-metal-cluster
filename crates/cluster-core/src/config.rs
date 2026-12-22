@@ -3,7 +3,7 @@
 
 use alloc::{string::String, vec::Vec};
 use core::{
-    net::{Ipv4Addr, SocketAddr, SocketAddrV4},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     time::Duration,
 };
 
@@ -33,7 +33,7 @@ pub struct SeedPeer {
 pub struct ClusterBootConfig {
     /// Logical cluster name (also prefixes S3 snapshot keys).
     pub cluster_name: String,
-    /// Optional explicit node ID (`None` derives from the node's IPv4 last octet).
+    /// Optional explicit node ID (`None` derives from the node's IP last octet).
     pub node_id: Option<u32>,
     /// Optional explicit boot epoch (`None` derives from boot UTC Unix seconds).
     pub node_epoch: Option<u64>,
@@ -246,15 +246,22 @@ impl ClusterBootConfig {
 
     /// Resolves this node's numeric ID from `self.node_id` or the last octet of `local_ip`.
     #[must_use]
-    pub fn resolve_node_id(&self, local_ip: Ipv4Addr) -> u32 {
+    pub fn resolve_node_id(&self, local_ip: IpAddr) -> u32 {
         self.node_id
-            .unwrap_or_else(|| u32::from(local_ip.octets()[3]).max(1))
+            .unwrap_or_else(|| default_node_id_for_ip(local_ip))
     }
 
     /// Returns `true` if S3 checkpointing and hydration are configured.
     #[must_use]
     pub fn s3_enabled(&self) -> bool {
         !self.s3_endpoint.is_empty() && !self.s3_bucket.is_empty()
+    }
+}
+
+fn default_node_id_for_ip(ip: IpAddr) -> u32 {
+    match ip {
+        IpAddr::V4(v4) => u32::from(v4.octets()[3]).max(1),
+        IpAddr::V6(v6) => u32::from(v6.octets()[15]).max(1),
     }
 }
 
@@ -267,19 +274,32 @@ fn parse_seed_peer(tok: &str, default_port: u16) -> Option<SeedPeer> {
     } else {
         (0, tok)
     };
-    let (ip_str, port) = if let Some((ip, p)) = host_port.rsplit_once(':') {
+    let (ip, port) = if let Some(rest) = host_port.strip_prefix('[') {
+        let (addr_str, tail) = rest.split_once(']')?;
+        let ip = IpAddr::V6(addr_str.parse::<Ipv6Addr>().ok()?);
+        let port = if tail.is_empty() {
+            default_port
+        } else {
+            let p = tail.strip_prefix(':')?;
+            p.parse::<u16>().ok()?
+        };
+        (ip, port)
+    } else if let Ok(v6) = host_port.parse::<Ipv6Addr>() {
+        (IpAddr::V6(v6), default_port)
+    } else if let Some((ip_str, p)) = host_port.rsplit_once(':') {
+        let ip = IpAddr::V4(ip_str.parse::<Ipv4Addr>().ok()?);
         (ip, p.parse::<u16>().ok()?)
     } else {
-        (host_port, default_port)
+        let ip = IpAddr::V4(host_port.parse::<Ipv4Addr>().ok()?);
+        (ip, default_port)
     };
-    let ip: Ipv4Addr = ip_str.parse().ok()?;
     let resolved_id = if node_id > 0 {
         node_id
     } else {
-        u32::from(ip.octets()[3]).max(1)
+        default_node_id_for_ip(ip)
     };
     Some(SeedPeer {
         node_id: resolved_id,
-        swim_addr: SocketAddr::V4(SocketAddrV4::new(ip, port)),
+        swim_addr: SocketAddr::new(ip, port),
     })
 }

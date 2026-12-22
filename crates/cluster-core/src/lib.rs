@@ -48,7 +48,7 @@ pub use glommio_cluster_inspect;
 mod tests {
     use alloc::{collections::BTreeMap, format, string::String, vec, vec::Vec};
     use core::{
-        net::{Ipv4Addr, SocketAddr, SocketAddrV4},
+        net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4},
         time::Duration,
     };
 
@@ -114,7 +114,7 @@ mod tests {
         fn add_node(&mut self, node_id: u32, epoch: u64, voters: Vec<u32>) {
             let ip = Ipv4Addr::new(10, 0, 42, 10 + node_id as u8);
             let cfg = Self::base_config(node_id, voters);
-            let eng = ClusterEngine::new(cfg, ip, epoch, None, self.now_ns);
+            let eng = ClusterEngine::new(cfg, IpAddr::V4(ip), epoch, None, self.now_ns);
             self.nodes.insert(node_id, (ip, eng));
         }
 
@@ -659,7 +659,7 @@ mod tests {
                 let ip = Ipv4Addr::new(10, 0, 42, 10 + node_id as u8);
                 let mut cfg = SimCluster::base_config(node_id, voters);
                 cfg.num_shards = local_shards as u16;
-                let engine = ClusterEngine::new(cfg, ip, epoch, None, self.now_ns)
+                let engine = ClusterEngine::new(cfg, IpAddr::V4(ip), epoch, None, self.now_ns)
                     .with_local_shards(local_shards);
                 let topo = engine.export_shard_topology();
                 let last_topo_gen = engine.topology_gen();
@@ -1076,6 +1076,216 @@ mod tests {
             let (resp, _, _) = sim.http_on_core(4, (i as usize) % 2, "GET", &format!("/kv/{k}"), &[]);
             assert_eq!(resp.status, "200 OK", "post-rebalance GET {k} on node-4 failed");
             assert_eq!(resp.body, expected.as_bytes());
+        }
+    }
+
+    #[test]
+    fn gmc2_wire_codec_roundtrips_ipv4_ipv6_and_decodes_legacy_gmc1() {
+        let v4_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 42, 11)), 7946);
+        let v6_addr = SocketAddr::new(
+            IpAddr::V6(Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 0x11)),
+            17946,
+        );
+        let meta = PeerMeta {
+            num_shards: 4,
+            raft_port: 17947,
+            admin_port: 19644,
+            app_port: 18080,
+        };
+
+        let v6_ping = SwimWireMsg::Ping {
+            seq: 42,
+            sender: swim_gossip::MemberRecord {
+                node_id: 1,
+                node_epoch: 9,
+                addr: v6_addr,
+                meta,
+                status: swim_gossip::MemberStatus::Alive,
+                incarnation: 3,
+            },
+            digest: vec![swim_gossip::MemberRecord {
+                node_id: 2,
+                node_epoch: 10,
+                addr: v4_addr,
+                meta,
+                status: swim_gossip::MemberStatus::Alive,
+                incarnation: 1,
+            }],
+        };
+        let encoded = encode_swim_msg(&v6_ping);
+        assert_eq!(&encoded[..4], b"GMC2");
+        assert_eq!(decode_swim_msg(&encoded), Some(v6_ping));
+
+        let v6_ping_req = SwimWireMsg::PingReq {
+            seq: 99,
+            requester_id: 1,
+            requester_addr: v6_addr,
+            target_id: 2,
+            target_addr: SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 27946),
+        };
+        let enc_pr = encode_swim_msg(&v6_ping_req);
+        assert_eq!(&enc_pr[..4], b"GMC2");
+        assert_eq!(decode_swim_msg(&enc_pr), Some(v6_ping_req));
+
+        let v6_join = RaftWireMsg::JoinRequest {
+            node_id: 4,
+            node_epoch: 7,
+            swim_addr: v6_addr,
+            meta,
+        };
+        let enc_join = encode_raft_msg(&v6_join);
+        assert_eq!(&enc_join[..4], b"GMC2");
+        assert_eq!(decode_raft_msg(&enc_join), Some(v6_join));
+
+        // Legacy GMC1 backwards-compatible decode (untagged 4-byte IPv4 + 2-byte port).
+        let mut gmc1 = Vec::new();
+        gmc1.extend_from_slice(b"GMC1");
+        gmc1.push(16); // RaftWireMsg::JoinRequest
+        gmc1.extend_from_slice(&4u32.to_le_bytes());
+        gmc1.extend_from_slice(&7u64.to_le_bytes());
+        gmc1.extend_from_slice(&[10, 0, 42, 11]);
+        gmc1.extend_from_slice(&7946u16.to_le_bytes());
+        gmc1.extend_from_slice(&meta.num_shards.to_le_bytes());
+        gmc1.extend_from_slice(&meta.raft_port.to_le_bytes());
+        gmc1.extend_from_slice(&meta.admin_port.to_le_bytes());
+        gmc1.extend_from_slice(&meta.app_port.to_le_bytes());
+        let crc = journal_core::crc32c(&gmc1);
+        gmc1.extend_from_slice(&crc.to_le_bytes());
+        assert_eq!(
+            decode_raft_msg(&gmc1),
+            Some(RaftWireMsg::JoinRequest {
+                node_id: 4,
+                node_epoch: 7,
+                swim_addr: v4_addr,
+                meta,
+            })
+        );
+
+        // PersistentState remains GMC1 on disk for backwards compatibility.
+        let pstate = raft_fsm::PersistentState {
+            current_term: 5,
+            voted_for: Some(2),
+            snapshot: None,
+            log: Vec::new(),
+        };
+        let pbytes = encode_persistent_state(&pstate);
+        assert_eq!(&pbytes[..4], b"GMC1");
+        assert_eq!(decode_persistent_state(&pbytes), Some(pstate));
+    }
+
+    #[test]
+    fn ipv6_seed_parsing_sim_cluster_and_loopback_multiport_work() {
+        let cfg = ClusterBootConfig::parse_user_data(
+            "seeds=1@[::1]:17946,2@[fd00::12],fd00::13,4@127.0.0.1:47946,10.0.42.15\n",
+        );
+        assert_eq!(cfg.seeds.len(), 5);
+        assert_eq!(
+            cfg.seeds[0],
+            SeedPeer {
+                node_id: 1,
+                swim_addr: SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 17946),
+            }
+        );
+        assert_eq!(
+            cfg.seeds[1],
+            SeedPeer {
+                node_id: 2,
+                swim_addr: SocketAddr::new(
+                    IpAddr::V6(Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 0x12)),
+                    DEFAULT_SWIM_PORT,
+                ),
+            }
+        );
+        assert_eq!(cfg.seeds[2].node_id, 0x13);
+        assert_eq!(
+            cfg.seeds[3],
+            SeedPeer {
+                node_id: 4,
+                swim_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 47946),
+            }
+        );
+        assert_eq!(cfg.seeds[4].node_id, 15);
+
+        // 1. 3-node IPv6 simulator (election, transparent forward, S3 failover, bracketed URLs).
+        let mut v6 = SimAppCluster::<KvApp>::three_node_ipv6();
+        assert!(v6.leader_id().is_some(), "IPv6 cluster failed to elect leader");
+        for i in 0..8u32 {
+            let r = v6.http(1, "PUT", &format!("/kv/v6-{i}"), format!("val-{i}").as_bytes());
+            assert_eq!(r.status, "200 OK");
+        }
+        for nid in 1..=3 {
+            let _ = v6.http(nid, "POST", "/checkpoint", &[]);
+        }
+        v6.step(100);
+        let rt = NodeRuntimeInfo {
+            runtime: String::from("tokio"),
+            service_name: String::from("kv-v6"),
+            arch: String::from("x86_64"),
+            nic_driver: String::from("loopback"),
+            cores: 1,
+            ..Default::default()
+        };
+        let snap = v6.engine(1).unwrap().inspect_snapshot(&rt);
+        assert_eq!(snap.runtime, "tokio");
+        assert_eq!(snap.service_name, "kv-v6");
+        assert!(
+            snap.members
+                .iter()
+                .all(|m| m.admin_base_url.as_deref().is_some_and(|u| u.starts_with("http://[fd00::"))),
+            "expected bracketed IPv6 admin_base_url, got {:?}",
+            snap.members
+        );
+
+        v6.kill_node(2);
+        for _ in 0..160 {
+            v6.step(25);
+        }
+        for i in 0..8u32 {
+            let r = v6.http(1, "GET", &format!("/kv/v6-{i}"), &[]);
+            assert_eq!(r.status, "200 OK");
+            assert_eq!(r.body, format!("val-{i}").as_bytes());
+        }
+
+        // 2. 3-node loopback multi-port on 127.0.0.1 (distinct swim/raft/app/admin ports per node).
+        let mut lo = SimAppCluster::<KvApp>::new(16);
+        let seeds: Vec<SeedPeer> = (1..=3u32)
+            .map(|id| SeedPeer {
+                node_id: id,
+                swim_addr: SocketAddr::new(
+                    IpAddr::V4(Ipv4Addr::LOCALHOST),
+                    17_000 + (id as u16) * 100,
+                ),
+            })
+            .collect();
+        for id in 1..=3u32 {
+            let base = 17_000 + (id as u16) * 100;
+            let cfg = ClusterBootConfig {
+                cluster_name: String::from("loopback-cluster"),
+                node_id: Some(id),
+                num_tablets: 16,
+                swim_port: base,
+                raft_port: base + 1,
+                app_port: base + 2,
+                admin: AdminConfig::dedicated(base + 3, "/_glommio"),
+                initial_voters: vec![1, 2, 3],
+                seeds: seeds.clone(),
+                ..Default::default()
+            };
+            lo.add_node_with_config(cfg, IpAddr::V4(Ipv4Addr::LOCALHOST), 1);
+        }
+        for _ in 0..150 {
+            lo.step(20);
+            if lo.leader_id().is_some() {
+                break;
+            }
+        }
+        assert!(lo.leader_id().is_some(), "loopback multi-port failed to elect leader");
+        for i in 0..6u32 {
+            let r = lo.http(1, "PUT", &format!("/kv/lo-{i}"), format!("v-{i}").as_bytes());
+            assert_eq!(r.status, "200 OK");
+            let g = lo.http(3, "GET", &format!("/kv/lo-{i}"), &[]);
+            assert_eq!(g.status, "200 OK");
+            assert_eq!(g.body, format!("v-{i}").as_bytes());
         }
     }
 }

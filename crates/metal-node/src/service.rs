@@ -16,7 +16,7 @@ use core::{
     cell::{Cell, RefCell},
     fmt::Write as _,
     future::Future,
-    net::Ipv4Addr,
+    net::{IpAddr, Ipv4Addr},
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
     time::Duration,
 };
@@ -528,7 +528,7 @@ fn build_service_admin_responses<S: MetalAsyncService>(
         }
     }
     let admin_port = parsed_boot.admin.effective_port(app_port).unwrap_or(0);
-    let node_id = parsed_boot.resolve_node_id(local_ip);
+    let node_id = parsed_boot.resolve_node_id(IpAddr::V4(local_ip));
     let cores = online_cores.max(1) as u16;
     let admin_base_url = if admin_port > 0 {
         Some(format!("http://{local_ip}:{admin_port}"))

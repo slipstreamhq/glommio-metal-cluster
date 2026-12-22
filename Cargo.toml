@@ -2,6 +2,8 @@
 resolver = "3"
 members = [
     "crates/cluster-core",
+    "crates/cluster-tokio",
+    "crates/cluster-glommio",
     "crates/ticker-app",
     "crates/pg-crud-app",
     "crates/wallet-actor-app",

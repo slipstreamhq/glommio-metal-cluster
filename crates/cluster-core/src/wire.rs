@@ -3,7 +3,7 @@
 //! Raft `PersistentState` NVMe serialization.
 
 use alloc::{string::String, vec::Vec};
-use core::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use core::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 
 use journal_core::crc32c;
 use raft_fsm::{EntryPayload, LogEntry, PersistentState, RaftSnapshot};
@@ -13,7 +13,8 @@ use tablet_topology::{
     TopologySnapshot,
 };
 
-const WIRE_MAGIC: [u8; 4] = *b"GMC1";
+const WIRE_MAGIC_V1: [u8; 4] = *b"GMC1";
+const WIRE_MAGIC_V2: [u8; 4] = *b"GMC2";
 const MAX_WIRE_STRING_BYTES: usize = 512;
 const MAX_WIRE_ITEMS: usize = 2048;
 
@@ -176,7 +177,13 @@ struct Writer(Vec<u8>);
 impl Writer {
     fn new(cap: usize) -> Self {
         let mut v = Vec::with_capacity(cap + 8);
-        v.extend_from_slice(&WIRE_MAGIC);
+        v.extend_from_slice(&WIRE_MAGIC_V2);
+        Self(v)
+    }
+
+    fn new_v1(cap: usize) -> Self {
+        let mut v = Vec::with_capacity(cap + 8);
+        v.extend_from_slice(&WIRE_MAGIC_V1);
         Self(v)
     }
 
@@ -203,15 +210,17 @@ impl Writer {
         self.0.extend_from_slice(&bytes[..usize::from(len)]);
     }
 
-    fn sock_v4(&mut self, addr: SocketAddr) {
+    fn sock_addr(&mut self, addr: SocketAddr) {
         match addr {
             SocketAddr::V4(v4) => {
+                self.u8(4);
                 self.0.extend_from_slice(&v4.ip().octets());
                 self.u16(v4.port());
             }
-            SocketAddr::V6(_) => {
-                self.0.extend_from_slice(&[0, 0, 0, 0]);
-                self.u16(0);
+            SocketAddr::V6(v6) => {
+                self.u8(6);
+                self.0.extend_from_slice(&v6.ip().octets());
+                self.u16(v6.port());
             }
         }
     }
@@ -226,7 +235,7 @@ impl Writer {
     fn member(&mut self, rec: &MemberRecord<u32, PeerMeta>) {
         self.u32(rec.node_id);
         self.u64(rec.node_epoch);
-        self.sock_v4(rec.addr);
+        self.sock_addr(rec.addr);
         self.peer_meta(rec.meta);
         self.u8(rec.status as u8);
         self.u64(rec.incarnation);
@@ -355,13 +364,21 @@ impl Writer {
 struct Reader<'a> {
     buf: &'a [u8],
     pos: usize,
+    v2: bool,
 }
 
 impl<'a> Reader<'a> {
     fn verify_frame(raw: &'a [u8]) -> Option<Self> {
-        if raw.len() < 9 || raw[..4] != WIRE_MAGIC {
+        if raw.len() < 9 {
             return None;
         }
+        let v2 = if raw[..4] == WIRE_MAGIC_V2 {
+            true
+        } else if raw[..4] == WIRE_MAGIC_V1 {
+            false
+        } else {
+            return None;
+        };
         let body_len = raw.len() - 4;
         let expected_crc = u32::from_le_bytes(raw[body_len..].try_into().ok()?);
         if crc32c(&raw[..body_len]) != expected_crc {
@@ -370,6 +387,7 @@ impl<'a> Reader<'a> {
         Some(Self {
             buf: &raw[..body_len],
             pos: 4,
+            v2,
         })
     }
 
@@ -408,13 +426,37 @@ impl<'a> Reader<'a> {
         Some(String::from(core::str::from_utf8(bytes).ok()?))
     }
 
-    fn sock_v4(&mut self) -> Option<SocketAddr> {
-        let ip = self.take(4)?;
-        let port = self.u16()?;
-        Some(SocketAddr::V4(SocketAddrV4::new(
-            Ipv4Addr::new(ip[0], ip[1], ip[2], ip[3]),
-            port,
-        )))
+    fn sock_addr(&mut self) -> Option<SocketAddr> {
+        if !self.v2 {
+            let ip = self.take(4)?;
+            let port = self.u16()?;
+            return Some(SocketAddr::V4(SocketAddrV4::new(
+                Ipv4Addr::new(ip[0], ip[1], ip[2], ip[3]),
+                port,
+            )));
+        }
+        match self.u8()? {
+            4 => {
+                let ip = self.take(4)?;
+                let port = self.u16()?;
+                Some(SocketAddr::V4(SocketAddrV4::new(
+                    Ipv4Addr::new(ip[0], ip[1], ip[2], ip[3]),
+                    port,
+                )))
+            }
+            6 => {
+                let ip = self.take(16)?;
+                let octets: [u8; 16] = ip.try_into().ok()?;
+                let port = self.u16()?;
+                Some(SocketAddr::V6(SocketAddrV6::new(
+                    Ipv6Addr::from(octets),
+                    port,
+                    0,
+                    0,
+                )))
+            }
+            _ => None,
+        }
     }
 
     fn peer_meta(&mut self) -> Option<PeerMeta> {
@@ -429,7 +471,7 @@ impl<'a> Reader<'a> {
     fn member(&mut self) -> Option<MemberRecord<u32, PeerMeta>> {
         let node_id = self.u32()?;
         let node_epoch = self.u64()?;
-        let addr = self.sock_v4()?;
+        let addr = self.sock_addr()?;
         let meta = self.peer_meta()?;
         let status = MemberStatus::from_u8(self.u8()?)?;
         let incarnation = self.u64()?;
@@ -615,9 +657,9 @@ pub fn encode_swim_msg(msg: &SwimWireMsg) -> Vec<u8> {
             w.u8(3);
             w.u64(*seq);
             w.u32(*requester_id);
-            w.sock_v4(*requester_addr);
+            w.sock_addr(*requester_addr);
             w.u32(*target_id);
-            w.sock_v4(*target_addr);
+            w.sock_addr(*target_addr);
         }
         SwimWireMsg::PingReqAck {
             seq,
@@ -677,9 +719,9 @@ pub fn decode_swim_msg(raw: &[u8]) -> Option<SwimWireMsg> {
         3 => Some(SwimWireMsg::PingReq {
             seq: r.u64()?,
             requester_id: r.u32()?,
-            requester_addr: r.sock_v4()?,
+            requester_addr: r.sock_addr()?,
             target_id: r.u32()?,
-            target_addr: r.sock_v4()?,
+            target_addr: r.sock_addr()?,
         }),
         4 => Some(SwimWireMsg::PingReqAck {
             seq: r.u64()?,
@@ -781,7 +823,7 @@ pub fn encode_raft_msg(msg: &RaftWireMsg) -> Vec<u8> {
             w.u8(16);
             w.u32(*node_id);
             w.u64(*node_epoch);
-            w.sock_v4(*swim_addr);
+            w.sock_addr(*swim_addr);
             w.peer_meta(*meta);
         }
         RaftWireMsg::DrainComplete {
@@ -859,7 +901,7 @@ pub fn decode_raft_msg(raw: &[u8]) -> Option<RaftWireMsg> {
         16 => Some(RaftWireMsg::JoinRequest {
             node_id: r.u32()?,
             node_epoch: r.u64()?,
-            swim_addr: r.sock_v4()?,
+            swim_addr: r.sock_addr()?,
             meta: r.peer_meta()?,
         }),
         17 => Some(RaftWireMsg::DrainComplete {
@@ -878,7 +920,7 @@ pub fn decode_raft_msg(raw: &[u8]) -> Option<RaftWireMsg> {
 pub fn encode_persistent_state(
     state: &PersistentState<TopologyCommand<u32>, TopologySnapshot<u32>, u32>,
 ) -> Vec<u8> {
-    let mut w = Writer::new(512);
+    let mut w = Writer::new_v1(512);
     w.u8(1); // version
     w.u64(state.current_term);
     match state.voted_for {
