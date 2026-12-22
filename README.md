@@ -11,8 +11,10 @@ Boots identically under local rootless QEMU/KVM (`unshare -r -n`, zero `sudo`) a
 | `crates/cluster-inspect` (`glommio-cluster-inspect`) | `#![no_std]` + `alloc`, `#![forbid(unsafe_code)]` | Runtime-agnostic JSON inspection schema, Prometheus exposition formatter, and collision-free `AdminConfig` (`DedicatedPort`, `SharedPort`, or `Disabled` with configurable path prefix). Re-usable by non-metal Linux `glommio-actors` and `actors-tokio` clusters. |
 | `crates/cluster-core` (`glommio-metal-cluster-core`) | `#![no_std]` + `alloc`, `#![forbid(unsafe_code)]` | Pure sans-IO generic `ClusterEngine<P: PartitionState = KvPartition>` and per-core `LocalShardEngine<P>` wiring `swim-gossip`, `raft-fsm`, `tablet-topology`, `journal-core`, and multi-shard S3 checkpoint/hydration orchestration. Defines the actor-agnostic `MetalApp` trait, built-in `KvApp`, and zero-dependency in-memory `SimAppCluster<A>` test harness. |
 | `crates/ticker-app` (`glommio-metal-ticker-app`) | `#![no_std]` + `alloc`, `#![forbid(unsafe_code)]` | Example clustered Top-10 stock ticker `MetalApp` (`TickerPartition` + embedded live HTML UI + `/api/quote/<SYM>` + `POST /api/trade/<SYM>`) demonstrating config-only standalone-to-3-AZ clustering with zero UEFI, PCIe, or actor-framework boilerplate. |
+| `crates/pg-crud-app` (`glommio-metal-pg-crud-app`) | `#![no_std]` + `alloc`, `#![forbid(unsafe_code)]` | Plain PostgreSQL CRUD REST app over `pg_client_core::portable::SqlExecutor` with zero actors, zero Raft, and zero SWIM — runs unchanged on Tokio, Linux Glommio, and bare-metal UEFI. |
+| `crates/wallet-actor-app` (`glommio-metal-wallet-app`) | `#![no_std]` + `alloc`, `#![forbid(unsafe_code)]` | Portable `actor-core` `DurableStateActor` (`WalletActor`) reading and writing unified `actor-store-s3` CRC32C objects identically across Tokio (`s3-tokio`), Linux Glommio (`glommio-object-store`), and bare-metal UEFI (`glommio-metal-node` `actor` feature). |
 | `crates/observer` (`glommio-cluster-observer`) | Host `std` binary (`#![forbid(unsafe_code)]`) | Flink-inspired live SSE Web UI (`GET /`, `/api/state`, `/api/stream`) polling each node's configured admin endpoint, visualizing live partition ownership and migrations, inspecting S3 bucket objects and PUT/GET transfer feeds, and optionally polling AWS EC2 instance states. |
-| `crates/metal-node` (`glommio-metal-node`) | `x86_64-unknown-uefi`, `aarch64-unknown-uefi` (`#![no_std]`) | Reusable Layer 4 bare-metal UEFI node SDK (`run_uefi_app::<A>` + `metal_node_main!`) encapsulating W^X SMP, `ShardAlloc`, `IoTopologyPolicy::Auto` multi-queue ENA/VirtIO-Net RSS with Layer 3 cross-core control-plane steering, disjoint per-core NVMe CRC32C WAL slices, `i6300esb` watchdog, fast ACPI S5 / PSCI graceful shutdown, IMDSv2, WebPKI TLS 1.3 S3 workers, `MetalUdpArpGuard`, transparent intra-node + cross-node HTTP forwarding, and isolated `:9644` Admin HTTP on all cores. Ships two thin UEFI binaries: `glommio-metal-cluster-node` (7 lines, `KvApp`) and `glommio-metal-ticker-node` (11 lines, `TickerApp`). |
+| `crates/metal-node` (`glommio-metal-node`) | `x86_64-unknown-uefi`, `aarch64-unknown-uefi` (`#![no_std]`) | Reusable Layer 4 bare-metal UEFI node SDK providing both clustered `run_uefi_app::<A>` / `metal_node_main!` and standalone async `MetalAsyncService` / `run_uefi_service::<S>` / `metal_service_main!` (with `pg::MetalPgStream` and opt-in `actor` feature). Ships four thin UEFI binaries: `glommio-metal-cluster-node` (7 lines, `KvApp`), `glommio-metal-ticker-node` (11 lines, `TickerApp`), `glommio-metal-pg-crud-node` (14 lines, zero actors/Raft/SWIM), and `glommio-metal-wallet-node` (14 lines, opt-in `actor` feature). |
 
 ## Layer 4 App SDK (`MetalApp` + `metal_node_main!`)
 
@@ -56,6 +58,12 @@ Boots 3 real UEFI bare-metal VMs with DHCPv4, local EC2 IMDSv2, local S3, and pe
 
 # Clustered Top-10 Stock Ticker in multi-queue RSS mode:
 ./scripts/run-qemu-cluster.sh --smoke --mq --bin glommio-metal-ticker-node
+
+# Standalone bare-metal PostgreSQL 18 CRUD (zero actors, zero Raft/SWIM):
+./scripts/run-qemu-pg-crud.sh --smoke --mq
+
+# Cross-runtime portable WalletActor (Tokio + Bare-Metal UEFI sharing one S3 bucket):
+./scripts/run-qemu-wallet-s3.sh --smoke --mq
 ```
 
 ### 2. Interactive Live Flink-Style Dashboard

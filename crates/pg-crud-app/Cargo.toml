@@ -1,0 +1,16 @@
+[package]
+name         = "glommio-metal-pg-crud-app"
+version.workspace      = true
+edition.workspace      = true
+rust-version.workspace = true
+license.workspace      = true
+authors.workspace      = true
+repository.workspace   = true
+description  = "Pure #![no_std], #![forbid(unsafe_code)] PostgreSQL CRUD REST app over pg_client_core::portable::SqlExecutor with zero actor or cluster coupling — runs unchanged on Tokio, Linux Glommio, and bare-metal UEFI."
+
+[features]
+default = []
+std     = ["pg-client-core/std"]
+
+[dependencies]
+pg-client-core = { git = "https://github.com/slipstreamhq/pg-client-core.git", rev = "449cbb6", default-features = false }

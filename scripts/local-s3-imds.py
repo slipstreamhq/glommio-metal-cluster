@@ -178,6 +178,9 @@ def make_imds_handler(cfg: argparse.Namespace):
             az = f"local-az-{az_suffix}"
 
             if self.path == "/latest/user-data":
+                extra = ""
+                for line in getattr(cfg, "extra_user_data", []) or []:
+                    extra += f"{line}\n"
                 user_data = (
                     f"cluster={cfg.cluster_name}\n"
                     f"node_id={node_id}\n"
@@ -194,6 +197,7 @@ def make_imds_handler(cfg: argparse.Namespace):
                     f"s3_bucket={cfg.s3_bucket}\n"
                     f"s3_region={cfg.s3_region}\n"
                     f"s3_path_style=true\n"
+                    f"{extra}"
                 )
                 print(f"[imds] served user-data to {peer_ip} (node_id={node_id}, az={az})", flush=True)
                 self._send(200, user_data.encode())
@@ -279,7 +283,35 @@ def make_s3_handler(data_dir: str):
                 self._send(400, b"<Error><Code>InvalidKey</Code></Error>", "application/xml")
                 return
             etag = hashlib.md5(body).hexdigest()
+            if_none_match = self.headers.get("If-None-Match")
+            if_match = self.headers.get("If-Match")
             with lock:
+                exists = os.path.isfile(fpath)
+                if if_none_match is not None and if_none_match.strip() == "*" and exists:
+                    self._send(
+                        412,
+                        b"<Error><Code>PreconditionFailed</Code><Message>Object already exists</Message></Error>",
+                        "application/xml",
+                    )
+                    return
+                if if_match is not None:
+                    want = if_match.strip().strip('"')
+                    if not exists:
+                        self._send(
+                            412,
+                            b"<Error><Code>PreconditionFailed</Code><Message>Object missing</Message></Error>",
+                            "application/xml",
+                        )
+                        return
+                    with open(fpath, "rb") as f:
+                        cur_etag = hashlib.md5(f.read()).hexdigest()
+                    if cur_etag != want:
+                        self._send(
+                            412,
+                            b"<Error><Code>PreconditionFailed</Code><Message>ETag mismatch</Message></Error>",
+                            "application/xml",
+                        )
+                        return
                 os.makedirs(os.path.dirname(fpath), exist_ok=True)
                 tmp = fpath + ".tmp"
                 with open(tmp, "wb") as f:
@@ -456,6 +488,8 @@ def main():
     p.add_argument("--s3-region", default="eu-north-1")
     p.add_argument("--control-port", type=int, default=0)
     p.add_argument("--spawn-helper", default="")
+    p.add_argument("--s3-dir", default="")
+    p.add_argument("--extra-user-data", action="append", default=[])
     args = p.parse_args()
 
     threads = [
@@ -466,7 +500,7 @@ def main():
     threads.append(threading.Thread(target=imds_srv.serve_forever, daemon=True))
     print(f"[imds] listening on http://{IMDS_IP}:80", flush=True)
 
-    s3_dir = os.path.join(args.work_dir, "s3-data")
+    s3_dir = args.s3_dir if args.s3_dir else os.path.join(args.work_dir, "s3-data")
     os.makedirs(os.path.join(s3_dir, args.s3_bucket), exist_ok=True)
     s3_srv = ThreadingHTTPServer((BRIDGE_IP, args.s3_port), make_s3_handler(s3_dir))
     threads.append(threading.Thread(target=s3_srv.serve_forever, daemon=True))

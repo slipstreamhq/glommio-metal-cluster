@@ -1,0 +1,22 @@
+[package]
+name                   = "glommio-metal-wallet-app"
+version.workspace      = true
+edition.workspace      = true
+rust-version.workspace = true
+license.workspace      = true
+authors.workspace      = true
+repository.workspace   = true
+description            = "Pure #![no_std], #![forbid(unsafe_code)] portable actor-core DurableStateActor (WalletActor) running unchanged on Tokio, Linux Glommio, and bare-metal UEFI over actor-store-s3."
+
+[features]
+default = []
+std     = ["actor-core/std"]
+
+[dependencies]
+actor-core = { git = "https://github.com/slipstreamhq/actor-core.git", rev = "65a6f28", default-features = false }
+
+[dev-dependencies]
+actor-core     = { git = "https://github.com/slipstreamhq/actor-core.git", rev = "65a6f28", features = ["sim", "std"] }
+actor-store-s3 = { git = "https://github.com/slipstreamhq/s3-core.git", rev = "379398c", features = ["std"] }
+s3-tokio       = { git = "https://github.com/slipstreamhq/s3-core.git", rev = "379398c" }
+tokio          = { version = "1", features = ["macros", "rt", "time"] }

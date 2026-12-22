@@ -24,8 +24,17 @@
 
 extern crate alloc;
 
+#[cfg(feature = "actor")]
+pub mod actor_host;
+pub mod pg;
 mod rss;
+pub mod service;
 mod wal;
+
+pub use crate::service::{
+    MetalAsyncService, MetalS3Client, OwnedServiceRequest, ServiceBootContext, ServiceResponse,
+    run_uefi_service,
+};
 
 use alloc::{collections::BTreeMap, format, rc::Rc, string::String, sync::Arc, vec, vec::Vec};
 use core::{
