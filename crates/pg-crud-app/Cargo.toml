@@ -14,6 +14,6 @@ std     = ["http1-core/std", "pg-client-core/std", "serde/std", "serde_json/std"
 
 [dependencies]
 http1-core     = { git = "https://github.com/slipstreamhq/http1-core.git", rev = "1a699c6", default-features = false }
-pg-client-core = { git = "https://github.com/slipstreamhq/pg-client-core.git", rev = "449cbb6", default-features = false }
+pg-client-core = { git = "https://github.com/slipstreamhq/pg-client-core.git", rev = "69ec753", default-features = false }
 serde          = { version = "1", default-features = false, features = ["alloc", "derive"] }
 serde_json     = { version = "1", default-features = false, features = ["alloc"] }

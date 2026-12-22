@@ -1,7 +1,7 @@
 //! Standalone bare-metal async HTTP service host ([`MetalAsyncService`],
 //! [`run_uefi_service`], and [`crate::metal_service_main!`]).
 //!
-//! Shares [`crate::boot_platform::MetalPlatformBoot`] with [`crate::run_uefi_app`],
+//! Shares `MetalPlatformBoot` with [`crate::run_uefi_app`],
 //! providing full UEFI bootstrap, W^X SMP, multi-queue hardware RSS scaling
 //! (`IoTopologyPolicy::Auto` with per-core ephemeral port partitioning),
 //! DHCPv4, EC2 IMDSv2 `user_data`, concurrent `spawn_local` request handling
@@ -619,7 +619,7 @@ async fn wait_service_core0_idle(
     .await;
 }
 
-/// Boots the bare-metal UEFI kernel via [`MetalPlatformBoot`], acquires DHCPv4
+/// Boots the bare-metal UEFI kernel via `MetalPlatformBoot`, acquires DHCPv4
 /// and IMDSv2 config, initializes `S`, scales inbound HTTP `:8080` across all
 /// hardware RSS NIC queues with concurrent `spawn_local` request execution,
 /// IRQ-parked idle waiting, and optional `:9644/_glommio/*` admin inspection,
@@ -640,7 +640,8 @@ pub unsafe fn run_uefi_service<S: MetalAsyncService>(
             image_handle,
             system_table,
             node_cfg,
-            RssSteerConfig::default_client_steering(),
+            false,
+            Some(RssSteerConfig::default_client_steering()),
             " (standalone async service)",
         )
     };
