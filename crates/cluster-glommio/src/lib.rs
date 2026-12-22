@@ -6,15 +6,30 @@
 //! - [`GlommioTransportKind::Udp`]: split UDP sockets (IPv4 & IPv6)
 //! - [`GlommioTransportKind::TcpMux`]: single-port TCP priority mux using
 //!   [`MuxFrameDecoder`] + [`MuxOutboundQueue`] (zero UDP)
+//! - [`GlommioTransportKind::MtlsMux`] (`feature = "tls"`): single-port TLS 1.3
+//!   mutual-TLS priority mux (zero UDP, passes `ClusterProfile::ZeroTrustMtls`)
+//! - [`GlommioTransportKind::QuicMux`] (`feature = "quic"`): single-port QUIC v1
+//!   encrypted priority mux with separate control/bulk streams (passes
+//!   `ClusterProfile::QuicMesh`)
 //!
 //! Includes durable CRC32C `journal-core` WAL files, direct peer-to-peer
 //! chunked tablet handoff (`DirectPeerStream`), optional `s3-core` S3
-//! checkpoints/hydration, transparent IPv4/IPv6 HTTP/1.1 forwarding, and
-//! fail-closed [`cluster_core::ClusterPolicy`] startup validation.
+//! checkpoints/hydration, transparent IPv4/IPv6 HTTP/1.1 or HTTPS/mTLS
+//! forwarding, and fail-closed [`cluster_core::ClusterPolicy`] startup validation.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs, missing_debug_implementations)]
 #![cfg_attr(doc, deny(rustdoc::broken_intra_doc_links))]
+
+#[cfg(feature = "quic")]
+pub mod quic;
+#[cfg(feature = "tls")]
+pub mod tls;
+
+#[cfg(feature = "quic")]
+pub use crate::quic::GlommioQuicConfig;
+#[cfg(feature = "tls")]
+pub use crate::tls::{DEFAULT_CLUSTER_MUX_ALPN, GlommioTlsConfig};
 
 use std::{
     cell::RefCell,
@@ -33,10 +48,12 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+#[cfg(feature = "quic")]
+use cluster_core::InboundControl;
 use cluster_core::{
     AppOutcome, AppRequest, AppResponse, ClusterAction, ClusterBootConfig, ClusterEngine,
-    ControlChannel, ControlEnvelope, MetalApp, MuxFrame, MuxFrameDecoder, MuxOutboundQueue,
-    NodeRuntimeInfo, TransportCapabilities, encode_mux_frame,
+    ClusterPolicy, ControlChannel, ControlEnvelope, IpCidr, IpFamilyPolicy, MetalApp, MuxFrame,
+    MuxFrameDecoder, MuxOutboundQueue, NodeRuntimeInfo, TransportCapabilities, encode_mux_frame,
 };
 use futures_lite::{
     future,
@@ -70,23 +87,63 @@ const MUX_DIAL_TIMEOUT: Duration = Duration::from_secs(3);
 const MUX_RECONNECT_BACKOFF: Duration = Duration::from_millis(80);
 const MUX_OUTBOUND_QUEUE_CAP: usize = 256;
 
+#[derive(Clone, Debug)]
+pub(crate) struct PeerAddrFilter {
+    ip_family: IpFamilyPolicy,
+    allowed_cidrs: Vec<IpCidr>,
+}
+
+impl PeerAddrFilter {
+    fn from_policy(policy: &ClusterPolicy) -> Self {
+        Self {
+            ip_family: policy.transport.ip_family,
+            allowed_cidrs: policy.security.allowed_peer_cidrs.clone(),
+        }
+    }
+
+    pub(crate) fn allows(&self, addr: SocketAddr) -> bool {
+        if !self.ip_family.allows(addr.ip()) {
+            return false;
+        }
+        if !self.allowed_cidrs.is_empty()
+            && !self.allowed_cidrs.iter().any(|c| c.contains(addr.ip()))
+        {
+            return false;
+        }
+        true
+    }
+}
+
 /// Ops-selectable Linux `io_uring` control-plane transport backend.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default)]
 pub enum GlommioTransportKind {
     /// Split UDP sockets for SWIM/Handoff and Raft (IPv4 & IPv6).
     #[default]
     Udp,
     /// Single-port TCP priority mux (`MuxFrameDecoder` + `MuxOutboundQueue`, zero UDP).
     TcpMux,
+    /// Single-port TLS 1.3 mutual-TLS priority mux (zero UDP, passes `ZeroTrustMtls`).
+    #[cfg(feature = "tls")]
+    MtlsMux(GlommioTlsConfig),
+    /// Single-port QUIC v1 encrypted priority mux with separate control/bulk streams
+    /// (passes `QuicMesh`, zero cross-lane HOL blocking).
+    #[cfg(feature = "quic")]
+    QuicMux(GlommioQuicConfig),
 }
 
 impl GlommioTransportKind {
     /// Declared [`TransportCapabilities`] checked fail-closed against `ClusterPolicy`.
     #[must_use]
-    pub const fn capabilities(self) -> TransportCapabilities {
+    pub const fn capabilities(&self) -> TransportCapabilities {
         match self {
             Self::Udp => TransportCapabilities::udp("glommio-io-uring-udp"),
             Self::TcpMux => TransportCapabilities::tcp_mux("glommio-io-uring-tcp-mux"),
+            #[cfg(feature = "tls")]
+            Self::MtlsMux(_) => TransportCapabilities::mtls_mux("glommio-io-uring-mtls-mux"),
+            #[cfg(feature = "quic")]
+            Self::QuicMux(cfg) => {
+                TransportCapabilities::quic_mux("glommio-io-uring-quic-mux", cfg.mutual_tls)
+            }
         }
     }
 }
@@ -158,7 +215,7 @@ async fn send_s3_http_once(req: S3HttpRequest) -> Result<S3HttpResponse, ObjectS
 
     let mut decoder = Http1ResponseDecoder::new(req.method.as_str(), req.max_response_bytes)
         .with_max_header_bytes(s3_core::MAX_HTTP_HEADER_BYTES);
-    let mut tmp = [0u8; 8192];
+    let mut tmp = vec![0u8; 8192];
     loop {
         let n = tcp
             .read(&mut tmp)
@@ -204,6 +261,10 @@ pub struct GlommioHostConfig {
     pub max_http_body_bytes: usize,
     /// `io_uring` submission/completion queue depth for the spawned executor (default `64`).
     pub ring_depth: usize,
+    /// Optional TLS 1.3 mTLS configuration for encrypting the app HTTP listener
+    /// and transparent cross-node request forwarding (`https://`).
+    #[cfg(feature = "tls")]
+    pub app_tls: Option<GlommioTlsConfig>,
 }
 
 impl GlommioHostConfig {
@@ -220,13 +281,24 @@ impl GlommioHostConfig {
             http_timeout: DEFAULT_HTTP_TIMEOUT,
             max_http_body_bytes: DEFAULT_MAX_HTTP_BODY_BYTES,
             ring_depth: 64,
+            #[cfg(feature = "tls")]
+            app_tls: None,
         }
     }
 
-    /// Selects the control-plane transport (`Udp` or 1-port `TcpMux`).
+    /// Selects the control-plane transport (`Udp`, `TcpMux`, `MtlsMux`, or `QuicMux`).
     #[must_use]
-    pub const fn with_transport(mut self, transport: GlommioTransportKind) -> Self {
+    pub fn with_transport(mut self, transport: GlommioTransportKind) -> Self {
         self.transport = transport;
+        self
+    }
+
+    /// Enables TLS 1.3 mTLS encryption for both the app listener and cross-node
+    /// transparent HTTP forwarding.
+    #[cfg(feature = "tls")]
+    #[must_use]
+    pub fn with_app_tls(mut self, tls: GlommioTlsConfig) -> Self {
+        self.app_tls = Some(tls);
         self
     }
 
@@ -507,10 +579,16 @@ enum ControlSender {
         raft_sock: Rc<UdpSocket>,
     },
     TcpMux {
+        #[cfg(feature = "tls")]
+        tls: Option<GlommioTlsConfig>,
         peers: RefCell<HashMap<SocketAddr, Rc<LocalPeerMuxLane>>>,
         priority_reserved_pct: u8,
         with_crc: bool,
         shutdown: Arc<AtomicBool>,
+    },
+    #[cfg(feature = "quic")]
+    Quic {
+        outbound_tx: LocalSender<ControlEnvelope>,
     },
 }
 
@@ -528,6 +606,8 @@ impl ControlSender {
                 sock.send_to(&env.payload, env.to_addr).await.is_ok()
             }
             Self::TcpMux {
+                #[cfg(feature = "tls")]
+                tls,
                 peers,
                 priority_reserved_pct,
                 with_crc,
@@ -551,8 +631,18 @@ impl ControlSender {
                         let addr = env.to_addr;
                         let crc = *with_crc;
                         let sh = Arc::clone(shutdown);
-                        glommio::spawn_local(mux_peer_tx_loop(addr, lane_bg, wake_rx, crc, sh))
-                            .detach();
+                        #[cfg(feature = "tls")]
+                        let tls_bg = tls.clone();
+                        glommio::spawn_local(mux_peer_tx_loop(
+                            addr,
+                            #[cfg(feature = "tls")]
+                            tls_bg,
+                            lane_bg,
+                            wake_rx,
+                            crc,
+                            sh,
+                        ))
+                        .detach();
                         lane
                     }
                 };
@@ -566,6 +656,8 @@ impl ControlSender {
                 }
                 pushed
             }
+            #[cfg(feature = "quic")]
+            Self::Quic { outbound_tx } => outbound_tx.try_send(env).is_ok(),
         }
     }
 }
@@ -652,6 +744,7 @@ where
             "glommio-cluster-{}",
             cfg.boot.node_id.unwrap_or(0)
         ))
+        .stack_size(4 * 1024 * 1024)
         .spawn(move || {
             let ex = LocalExecutorBuilder::default()
                 .ring_depth(ring_depth)
@@ -704,6 +797,13 @@ enum BoundControlListeners {
     },
     TcpMux {
         mux_listener: TcpListener,
+        #[cfg(feature = "tls")]
+        tls: Option<GlommioTlsConfig>,
+    },
+    #[cfg(feature = "quic")]
+    Quic {
+        udp_sock: Rc<UdpSocket>,
+        quic_cfg: GlommioQuicConfig,
     },
 }
 
@@ -744,7 +844,7 @@ async fn run_glommio_cluster_node_inner<A: MetalApp + 'static>(
     }
 
     let bind_result: io::Result<BoundGlommioResources> = (|| {
-        let (control, swim_addr, raft_addr) = match cfg.transport {
+        let (control, swim_addr, raft_addr) = match cfg.transport.clone() {
             GlommioTransportKind::Udp => {
                 let swim_sock = Rc::new(
                     UdpSocket::bind(SocketAddr::new(cfg.bind_ip, cfg.boot.swim_port))
@@ -777,7 +877,50 @@ async fn run_glommio_cluster_node_inner<A: MetalApp + 'static>(
                     .local_addr()
                     .map_err(|e| io::Error::other(format!("mux local_addr: {e}")))?;
                 cfg.boot.mux_port = Some(bound.port());
-                (BoundControlListeners::TcpMux { mux_listener }, bound, bound)
+                (
+                    BoundControlListeners::TcpMux {
+                        mux_listener,
+                        #[cfg(feature = "tls")]
+                        tls: None,
+                    },
+                    bound,
+                    bound,
+                )
+            }
+            #[cfg(feature = "tls")]
+            GlommioTransportKind::MtlsMux(tls_cfg) => {
+                let port = cfg.boot.mux_port.unwrap_or(cfg.boot.swim_port);
+                let mux_listener = TcpListener::bind(SocketAddr::new(cfg.bind_ip, port))
+                    .map_err(|e| io::Error::other(format!("bind mtls mux: {e}")))?;
+                let bound = mux_listener
+                    .local_addr()
+                    .map_err(|e| io::Error::other(format!("mtls mux local_addr: {e}")))?;
+                cfg.boot.mux_port = Some(bound.port());
+                (
+                    BoundControlListeners::TcpMux {
+                        mux_listener,
+                        tls: Some(tls_cfg),
+                    },
+                    bound,
+                    bound,
+                )
+            }
+            #[cfg(feature = "quic")]
+            GlommioTransportKind::QuicMux(quic_cfg) => {
+                let port = cfg.boot.mux_port.unwrap_or(cfg.boot.swim_port);
+                let udp_sock = Rc::new(
+                    UdpSocket::bind(SocketAddr::new(cfg.bind_ip, port))
+                        .map_err(|e| io::Error::other(format!("bind quic mux udp: {e}")))?,
+                );
+                let bound = udp_sock
+                    .local_addr()
+                    .map_err(|e| io::Error::other(format!("quic mux local_addr: {e}")))?;
+                cfg.boot.mux_port = Some(bound.port());
+                (
+                    BoundControlListeners::Quic { udp_sock, quic_cfg },
+                    bound,
+                    bound,
+                )
             }
         };
 
@@ -904,8 +1047,24 @@ async fn run_glommio_cluster_node_inner<A: MetalApp + 'static>(
 
     let mut stop_senders: Vec<LocalSender<()>> = Vec::new();
     let mut local_tasks = Vec::new();
+    let peer_filter = PeerAddrFilter::from_policy(&cfg.boot.policy);
 
-    let (sender, udp_listeners, mux_listener_opt) = match control {
+    enum ControlLoopSetup {
+        Udp(Rc<UdpSocket>, Rc<UdpSocket>),
+        TcpMux {
+            listener: TcpListener,
+            #[cfg(feature = "tls")]
+            tls: Option<GlommioTlsConfig>,
+        },
+        #[cfg(feature = "quic")]
+        Quic {
+            udp_sock: Rc<UdpSocket>,
+            quic_cfg: GlommioQuicConfig,
+            outbound_rx: local_channel::LocalReceiver<ControlEnvelope>,
+        },
+    }
+
+    let (sender, control_setup) = match control {
         BoundControlListeners::Udp {
             swim_sock,
             raft_sock,
@@ -914,19 +1073,39 @@ async fn run_glommio_cluster_node_inner<A: MetalApp + 'static>(
                 swim_sock: Rc::clone(&swim_sock),
                 raft_sock: Rc::clone(&raft_sock),
             }),
-            Some((swim_sock, raft_sock)),
-            None,
+            ControlLoopSetup::Udp(swim_sock, raft_sock),
         ),
-        BoundControlListeners::TcpMux { mux_listener } => (
+        BoundControlListeners::TcpMux {
+            mux_listener,
+            #[cfg(feature = "tls")]
+            tls,
+        } => (
             Rc::new(ControlSender::TcpMux {
+                #[cfg(feature = "tls")]
+                tls: tls.clone(),
                 peers: RefCell::new(HashMap::new()),
                 priority_reserved_pct: priority_pct,
                 with_crc,
                 shutdown: Arc::clone(&shutdown),
             }),
-            None,
-            Some(mux_listener),
+            ControlLoopSetup::TcpMux {
+                listener: mux_listener,
+                #[cfg(feature = "tls")]
+                tls,
+            },
         ),
+        #[cfg(feature = "quic")]
+        BoundControlListeners::Quic { udp_sock, quic_cfg } => {
+            let (outbound_tx, outbound_rx) = local_channel::new_unbounded::<ControlEnvelope>();
+            (
+                Rc::new(ControlSender::Quic { outbound_tx }),
+                ControlLoopSetup::Quic {
+                    udp_sock,
+                    quic_cfg,
+                    outbound_rx,
+                },
+            )
+        }
     };
 
     // Optional S3 worker on the same thread-per-core LocalExecutor.
@@ -951,46 +1130,91 @@ async fn run_glommio_cluster_node_inner<A: MetalApp + 'static>(
         None
     };
 
-    // Control RX loops (either split UDP or 1-port TCP Mux).
-    if let Some((swim_sock, raft_sock)) = udp_listeners {
-        let (stop_tx, stop_rx) = local_channel::new_unbounded::<()>();
-        stop_senders.push(stop_tx);
-        local_tasks.push(glommio::spawn_local(udp_rx_loop(
-            swim_sock,
-            Rc::clone(&sender),
-            Rc::clone(&state),
-            s3_tx.clone(),
-            stop_rx,
-            true,
-        )));
+    // Control RX loops (split UDP, 1-port TCP/mTLS Mux, or 1-port QUIC Mux).
+    match control_setup {
+        ControlLoopSetup::Udp(swim_sock, raft_sock) => {
+            let (stop_tx, stop_rx) = local_channel::new_unbounded::<()>();
+            stop_senders.push(stop_tx);
+            local_tasks.push(glommio::spawn_local(udp_rx_loop(
+                swim_sock,
+                Rc::clone(&sender),
+                Rc::clone(&state),
+                s3_tx.clone(),
+                stop_rx,
+                peer_filter.clone(),
+                true,
+            )));
 
-        let (stop_tx, stop_rx) = local_channel::new_unbounded::<()>();
-        stop_senders.push(stop_tx);
-        local_tasks.push(glommio::spawn_local(udp_rx_loop(
-            raft_sock,
-            Rc::clone(&sender),
-            Rc::clone(&state),
-            s3_tx.clone(),
-            stop_rx,
-            false,
-        )));
-    }
-    if let Some(mux_listener) = mux_listener_opt {
-        let (stop_tx, stop_rx) = local_channel::new_unbounded::<()>();
-        stop_senders.push(stop_tx);
-        local_tasks.push(glommio::spawn_local(mux_accept_loop(
-            mux_listener,
-            Rc::clone(&sender),
-            Rc::clone(&state),
-            s3_tx.clone(),
-            stop_rx,
-            max_frame_bytes,
-            with_crc,
-            Arc::clone(&shutdown),
-        )));
+            let (stop_tx, stop_rx) = local_channel::new_unbounded::<()>();
+            stop_senders.push(stop_tx);
+            local_tasks.push(glommio::spawn_local(udp_rx_loop(
+                raft_sock,
+                Rc::clone(&sender),
+                Rc::clone(&state),
+                s3_tx.clone(),
+                stop_rx,
+                peer_filter.clone(),
+                false,
+            )));
+        }
+        ControlLoopSetup::TcpMux {
+            listener,
+            #[cfg(feature = "tls")]
+            tls,
+        } => {
+            let (stop_tx, stop_rx) = local_channel::new_unbounded::<()>();
+            stop_senders.push(stop_tx);
+            local_tasks.push(glommio::spawn_local(mux_accept_loop(
+                listener,
+                #[cfg(feature = "tls")]
+                tls,
+                Rc::clone(&sender),
+                Rc::clone(&state),
+                s3_tx.clone(),
+                stop_rx,
+                peer_filter.clone(),
+                max_frame_bytes,
+                with_crc,
+                Arc::clone(&shutdown),
+            )));
+        }
+        #[cfg(feature = "quic")]
+        ControlLoopSetup::Quic {
+            udp_sock,
+            quic_cfg,
+            outbound_rx,
+        } => {
+            let (inbound_tx, inbound_rx) = local_channel::new_unbounded::<InboundControl>();
+            let (stop_tx1, stop_rx1) = local_channel::new_unbounded::<()>();
+            stop_senders.push(stop_tx1);
+            local_tasks.push(glommio::spawn_local(Box::pin(
+                crate::quic::run_glommio_quic_mux_driver(
+                    udp_sock,
+                    quic_cfg,
+                    outbound_rx,
+                    inbound_tx,
+                    stop_rx1,
+                    Arc::clone(&shutdown),
+                    peer_filter.clone(),
+                    max_frame_bytes,
+                    priority_pct,
+                    with_crc,
+                ),
+            )));
+
+            let (stop_tx2, stop_rx2) = local_channel::new_unbounded::<()>();
+            stop_senders.push(stop_tx2);
+            local_tasks.push(glommio::spawn_local(quic_inbound_dispatch_loop(
+                inbound_rx,
+                Rc::clone(&sender),
+                Rc::clone(&state),
+                s3_tx.clone(),
+                stop_rx2,
+            )));
+        }
     }
 
-    // App HTTP listener (+ shared admin when configured).
+    // App HTTP (or HTTPS/mTLS) listener (+ shared admin when configured).
     {
         let (stop_tx, stop_rx) = local_channel::new_unbounded::<()>();
         stop_senders.push(stop_tx);
@@ -1004,6 +1228,8 @@ async fn run_glommio_cluster_node_inner<A: MetalApp + 'static>(
             false,
             cfg.http_timeout,
             cfg.max_http_body_bytes,
+            #[cfg(feature = "tls")]
+            cfg.app_tls.clone(),
         )));
     }
 
@@ -1021,6 +1247,8 @@ async fn run_glommio_cluster_node_inner<A: MetalApp + 'static>(
             true,
             cfg.http_timeout,
             cfg.max_http_body_bytes,
+            #[cfg(feature = "tls")]
+            None,
         )));
     }
 
@@ -1124,12 +1352,85 @@ async fn execute_actions<A: MetalApp>(
     }
 }
 
+enum GlommioConnStream {
+    Plain(TcpStream),
+    #[cfg(feature = "tls")]
+    Tls(Box<crate::tls::GlommioTlsStream>),
+}
+
+impl GlommioConnStream {
+    async fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Plain(s) => s.read(buf).await,
+            #[cfg(feature = "tls")]
+            Self::Tls(s) => s.read(buf).await,
+        }
+    }
+
+    async fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
+        match self {
+            Self::Plain(s) => s.write_all(buf).await,
+            #[cfg(feature = "tls")]
+            Self::Tls(s) => s.write_all(buf).await,
+        }
+    }
+
+    async fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Self::Plain(s) => s.flush().await,
+            #[cfg(feature = "tls")]
+            Self::Tls(s) => s.flush().await,
+        }
+    }
+}
+
+#[cfg(feature = "quic")]
+async fn quic_inbound_dispatch_loop<A: MetalApp>(
+    inbound_rx: local_channel::LocalReceiver<InboundControl>,
+    sender: Rc<ControlSender>,
+    state: Rc<RefCell<NodeState<A>>>,
+    s3_tx: Option<Rc<LocalSender<S3Job>>>,
+    stop_rx: local_channel::LocalReceiver<()>,
+) {
+    loop {
+        let msg = future::or(
+            async { inbound_rx.recv().await },
+            async {
+                let _ = stop_rx.recv().await;
+                None
+            },
+        )
+        .await;
+        let Some(msg) = msg else {
+            break;
+        };
+        let actions = {
+            let mut st = state.borrow_mut();
+            st.rx_packets = st.rx_packets.saturating_add(1);
+            let now_ns = st.now_ns();
+            match msg.channel {
+                ControlChannel::Swim => st.engine.on_swim_udp(msg.from_addr, &msg.payload, now_ns),
+                ControlChannel::Raft => st.engine.on_raft_udp(msg.from_addr, &msg.payload, now_ns),
+                ControlChannel::Handoff => {
+                    st.engine
+                        .on_handoff_packet(msg.from_addr, &msg.payload, now_ns)
+                }
+                ControlChannel::Admin | ControlChannel::AppData => Vec::new(),
+            }
+        };
+        if !actions.is_empty() {
+            execute_actions(actions, &state, &sender, &s3_tx).await;
+        }
+    }
+}
+
 async fn udp_rx_loop<A: MetalApp>(
     rx_sock: Rc<UdpSocket>,
     sender: Rc<ControlSender>,
     state: Rc<RefCell<NodeState<A>>>,
     s3_tx: Option<Rc<LocalSender<S3Job>>>,
     stop_rx: local_channel::LocalReceiver<()>,
+    filter: PeerAddrFilter,
     is_swim: bool,
 ) {
     let mut buf = vec![0u8; MAX_UDP_PACKET_BYTES];
@@ -1148,6 +1449,9 @@ async fn udp_rx_loop<A: MetalApp>(
         let Ok((n, from)) = pkt else {
             continue;
         };
+        if !filter.allows(from) {
+            continue;
+        }
         let actions = {
             let mut st = state.borrow_mut();
             st.rx_packets = st.rx_packets.saturating_add(1);
@@ -1169,10 +1473,12 @@ async fn udp_rx_loop<A: MetalApp>(
 #[allow(clippy::too_many_arguments)]
 async fn mux_accept_loop<A: MetalApp + 'static>(
     listener: TcpListener,
+    #[cfg(feature = "tls")] tls: Option<GlommioTlsConfig>,
     sender: Rc<ControlSender>,
     state: Rc<RefCell<NodeState<A>>>,
     s3_tx: Option<Rc<LocalSender<S3Job>>>,
     stop_rx: local_channel::LocalReceiver<()>,
+    filter: PeerAddrFilter,
     max_frame_bytes: usize,
     require_crc: bool,
     shutdown: Arc<AtomicBool>,
@@ -1192,31 +1498,57 @@ async fn mux_accept_loop<A: MetalApp + 'static>(
         let Ok(stream) = res else {
             continue;
         };
-        let _ = stream.set_nodelay(true);
         let peer = stream
             .peer_addr()
             .unwrap_or_else(|_| SocketAddr::new(IpAddr::from([127, 0, 0, 1]), 0));
+        if !filter.allows(peer) {
+            drop(stream);
+            continue;
+        }
+        let _ = stream.set_nodelay(true);
         let snd = Rc::clone(&sender);
         let st = Rc::clone(&state);
         let s3 = s3_tx.clone();
         let sh = Arc::clone(&shutdown);
-        glommio::spawn_local(mux_read_conn(
-            stream,
-            peer,
-            snd,
-            st,
-            s3,
-            max_frame_bytes,
-            require_crc,
-            sh,
-        ))
+        #[cfg(feature = "tls")]
+        let tls_clone = tls.clone();
+        glommio::spawn_local(Box::pin(async move {
+            #[cfg(feature = "tls")]
+            let conn = if let Some(tls_cfg) = tls_clone {
+                let Ok(Ok(tls_stream)) = glommio::future::timeout(
+                    MUX_DIAL_TIMEOUT,
+                    crate::tls::GlommioTlsStream::accept(stream, Arc::clone(&tls_cfg.server_config)),
+                )
+                .await
+                else {
+                    return;
+                };
+                GlommioConnStream::Tls(Box::new(tls_stream))
+            } else {
+                GlommioConnStream::Plain(stream)
+            };
+            #[cfg(not(feature = "tls"))]
+            let conn = GlommioConnStream::Plain(stream);
+
+            mux_read_conn(
+                conn,
+                peer,
+                snd,
+                st,
+                s3,
+                max_frame_bytes,
+                require_crc,
+                sh,
+            )
+            .await;
+        }))
         .detach();
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn mux_read_conn<A: MetalApp>(
-    mut stream: TcpStream,
+    mut stream: GlommioConnStream,
     peer: SocketAddr,
     sender: Rc<ControlSender>,
     state: Rc<RefCell<NodeState<A>>>,
@@ -1226,7 +1558,7 @@ async fn mux_read_conn<A: MetalApp>(
     shutdown: Arc<AtomicBool>,
 ) {
     let mut dec = MuxFrameDecoder::new(max_frame_bytes, require_crc);
-    let mut tmp = [0u8; 8192];
+    let mut tmp = vec![0u8; 8192];
     while !shutdown.load(Ordering::Acquire) {
         let Ok(n) = stream.read(&mut tmp).await else {
             break;
@@ -1268,12 +1600,13 @@ async fn mux_read_conn<A: MetalApp>(
 
 async fn mux_peer_tx_loop(
     addr: SocketAddr,
+    #[cfg(feature = "tls")] tls: Option<GlommioTlsConfig>,
     lane: Rc<LocalPeerMuxLane>,
     wake_rx: local_channel::LocalReceiver<()>,
     with_crc: bool,
     shutdown: Arc<AtomicBool>,
 ) {
-    let mut conn: Option<TcpStream> = None;
+    let mut conn: Option<GlommioConnStream> = None;
     while !shutdown.load(Ordering::Acquire) {
         let maybe_frame = lane.queue.borrow_mut().pop();
         let Some(frame) = maybe_frame else {
@@ -1297,10 +1630,34 @@ async fn mux_peer_tx_loop(
             }
             conn = None;
         }
-        if let Ok(Ok(mut tcp)) = glommio::future::timeout(MUX_DIAL_TIMEOUT, TcpStream::connect(addr)).await {
+        if let Ok(Ok(tcp)) = glommio::future::timeout(MUX_DIAL_TIMEOUT, TcpStream::connect(addr)).await
+        {
             let _ = tcp.set_nodelay(true);
-            if tcp.write_all(&wire).await.is_ok() && tcp.flush().await.is_ok() {
-                conn = Some(tcp);
+            #[cfg(feature = "tls")]
+            let maybe_stream = if let Some(ref tls_cfg) = tls {
+                glommio::future::timeout(
+                    MUX_DIAL_TIMEOUT,
+                    crate::tls::GlommioTlsStream::connect(
+                        tcp,
+                        Arc::clone(&tls_cfg.client_config),
+                        tls_cfg.server_name.clone(),
+                    ),
+                )
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .map(|s| GlommioConnStream::Tls(Box::new(s)))
+            } else {
+                Some(GlommioConnStream::Plain(tcp))
+            };
+            #[cfg(not(feature = "tls"))]
+            let maybe_stream = Some(GlommioConnStream::Plain(tcp));
+
+            if let Some(mut s) = maybe_stream
+                && s.write_all(&wire).await.is_ok()
+                && s.flush().await.is_ok()
+            {
+                conn = Some(s);
                 continue;
             }
         }
@@ -1435,6 +1792,7 @@ async fn http_accept_loop<A: MetalApp + 'static>(
     admin_only: bool,
     timeout: Duration,
     max_body: usize,
+    #[cfg(feature = "tls")] app_tls: Option<GlommioTlsConfig>,
 ) {
     loop {
         let accepted = future::or(
@@ -1455,20 +1813,50 @@ async fn http_accept_loop<A: MetalApp + 'static>(
         let st = Rc::clone(&state);
         let snd = Rc::clone(&sender);
         let s3 = s3_tx.clone();
-        glommio::spawn_local(async move {
+        #[cfg(feature = "tls")]
+        let tls_clone = app_tls.clone();
+        glommio::spawn_local(Box::pin(async move {
+            #[cfg(feature = "tls")]
+            let conn = if let Some(ref tls_cfg) = tls_clone {
+                let Ok(Ok(tls_stream)) = glommio::future::timeout(
+                    timeout,
+                    crate::tls::GlommioTlsStream::accept(stream, Arc::clone(&tls_cfg.server_config)),
+                )
+                .await
+                else {
+                    return;
+                };
+                GlommioConnStream::Tls(Box::new(tls_stream))
+            } else {
+                GlommioConnStream::Plain(stream)
+            };
+            #[cfg(not(feature = "tls"))]
+            let conn = GlommioConnStream::Plain(stream);
+
             let _ = glommio::future::timeout(
                 timeout,
-                handle_http_conn(stream, st, snd, s3, allow_admin, admin_only, timeout, max_body),
+                handle_http_conn(
+                    conn,
+                    st,
+                    snd,
+                    s3,
+                    allow_admin,
+                    admin_only,
+                    timeout,
+                    max_body,
+                    #[cfg(feature = "tls")]
+                    tls_clone,
+                ),
             )
             .await;
-        })
+        }))
         .detach();
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn handle_http_conn<A: MetalApp>(
-    mut stream: TcpStream,
+    mut stream: GlommioConnStream,
     state: Rc<RefCell<NodeState<A>>>,
     sender: Rc<ControlSender>,
     s3_tx: Option<Rc<LocalSender<S3Job>>>,
@@ -1476,9 +1864,10 @@ async fn handle_http_conn<A: MetalApp>(
     admin_only: bool,
     timeout: Duration,
     max_body: usize,
+    #[cfg(feature = "tls")] fwd_tls: Option<GlommioTlsConfig>,
 ) -> io::Result<()> {
     let mut buf = Vec::with_capacity(1024);
-    let mut tmp = [0u8; 4096];
+    let mut tmp = vec![0u8; 4096];
     let hdr_end = loop {
         if let Some(pos) = find_header_end(&buf) {
             break pos;
@@ -1601,8 +1990,17 @@ async fn handle_http_conn<A: MetalApp>(
         AppOutcome::Forward {
             owner_http_addr, ..
         } => {
-            match forward_http_request(owner_http_addr, &method, &raw_path, &body, timeout, max_body)
-                .await
+            match forward_http_request(
+                owner_http_addr,
+                &method,
+                &raw_path,
+                &body,
+                timeout,
+                max_body,
+                #[cfg(feature = "tls")]
+                fwd_tls.as_ref(),
+            )
+            .await
             {
                 Ok((status, ct, resp_body)) => {
                     write_response(&mut stream, status, &ct, &resp_body).await?;
@@ -1629,32 +2027,63 @@ async fn forward_http_request(
     body: &[u8],
     timeout: Duration,
     max_body: usize,
+    #[cfg(feature = "tls")] fwd_tls: Option<&GlommioTlsConfig>,
 ) -> Result<(&'static str, String, Vec<u8>), String> {
-    let url = format!("http://{owner_addr}{raw_path}");
+    #[cfg(feature = "tls")]
+    let scheme = if fwd_tls.is_some() { "https" } else { "http" };
+    #[cfg(not(feature = "tls"))]
+    let scheme = "http";
+    let url = format!("{scheme}://{owner_addr}{raw_path}");
     let parsed = ParsedUrl::parse(&url).map_err(|e| format!("{e}"))?;
     let headers = vec![(String::from("x-glommio-forwarded"), String::from("1"))];
     let head = encode_request_head(method, &parsed, &headers, body.len())
         .map_err(|e| format!("{e}"))?;
 
-    let mut tcp = glommio::future::timeout(timeout, TcpStream::connect(owner_addr))
+    let tcp = glommio::future::timeout(timeout, TcpStream::connect(owner_addr))
         .await
         .map_err(|_| String::from("connect timeout"))?
         .map_err(|e| format!("connect: {e}"))?;
     let _ = tcp.set_nodelay(true);
-    tcp.write_all(&head)
+
+    #[cfg(feature = "tls")]
+    let mut stream = if let Some(tls_cfg) = fwd_tls {
+        let tls = glommio::future::timeout(
+            timeout,
+            crate::tls::GlommioTlsStream::connect(
+                tcp,
+                Arc::clone(&tls_cfg.client_config),
+                tls_cfg.server_name.clone(),
+            ),
+        )
+        .await
+        .map_err(|_| String::from("tls handshake timeout"))?
+        .map_err(|e| format!("tls handshake: {e}"))?;
+        GlommioConnStream::Tls(Box::new(tls))
+    } else {
+        GlommioConnStream::Plain(tcp)
+    };
+    #[cfg(not(feature = "tls"))]
+    let mut stream = GlommioConnStream::Plain(tcp);
+
+    stream
+        .write_all(&head)
         .await
         .map_err(|e| format!("write head: {e}"))?;
     if !body.is_empty() {
-        tcp.write_all(body)
+        stream
+            .write_all(body)
             .await
             .map_err(|e| format!("write body: {e}"))?;
     }
-    tcp.flush().await.map_err(|e| format!("flush: {e}"))?;
+    stream.flush().await.map_err(|e| format!("flush: {e}"))?;
 
     let mut decoder = Http1ResponseDecoder::new(method, max_body);
-    let mut tmp = [0u8; 4096];
+    let mut tmp = vec![0u8; 4096];
     let wire = loop {
-        let n = tcp.read(&mut tmp).await.map_err(|e| format!("read: {e}"))?;
+        let n = stream
+            .read(&mut tmp)
+            .await
+            .map_err(|e| format!("read: {e}"))?;
         if n == 0 {
             break decoder.finish_eof().map_err(|e| format!("{e}"))?;
         }
@@ -1671,7 +2100,7 @@ async fn forward_http_request(
 }
 
 async fn write_response(
-    stream: &mut TcpStream,
+    stream: &mut GlommioConnStream,
     status: &str,
     content_type: &str,
     body: &[u8],

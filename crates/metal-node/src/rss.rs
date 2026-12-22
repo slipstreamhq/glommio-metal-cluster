@@ -2,7 +2,7 @@
 //! intra-node / cross-node HTTP forwarding messages, and cancel-safe combined
 //! NIC + cross-core channel idle wait (`wait_net_or_channels`).
 
-use alloc::{string::String, sync::Arc, vec::Vec};
+use alloc::{boxed::Box, string::String, sync::Arc, vec::Vec};
 use core::{
     cell::UnsafeCell,
     future::Future,
@@ -128,14 +128,18 @@ impl RssCoreStats {
     }
 }
 
+/// Optional shared TLS 1.3 server config and listening port for encrypted VPC forwarding.
+pub(crate) type AppTlsServerCfg = Option<(Arc<glommio_metal_net::rustls::ServerConfig>, u16)>;
+
 /// Control and intra-node data-plane message delivered to any RSS shard
 /// (`0..Q-1`) over its lock-free `MetalSender<ShardMsg>` channel.
 pub(crate) enum ShardMsg {
     /// Initial cluster configuration and topology sent once from Core 0 to AP
     /// cores (`1..Q-1`) immediately after DHCPv4 + IMDSv2 complete.
     Init {
-        cfg: ClusterBootConfig,
+        cfg: Box<ClusterBootConfig>,
         initial_topo: Arc<ShardTopologySnapshot>,
+        app_tls: AppTlsServerCfg,
     },
     /// Newer Raft-committed topology, leadership, or hydration snapshot.
     UpdateTopology(Arc<ShardTopologySnapshot>),

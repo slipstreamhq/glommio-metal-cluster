@@ -16,6 +16,9 @@ use core::{
     pin::Pin,
 };
 
+pub use crate::transport::{
+    DEFAULT_METAL_MUX_ALPN, MetalControlTransport, MetalQuicPeerConfig, MetalTransportKind,
+};
 pub use actor_core;
 pub use actor_core::cluster::{
     ClusterBootConfig, ClusterControlPlane, ClusterPolicy, ClusterProfile, ControlPlaneDriver,
@@ -245,18 +248,54 @@ impl ControlTransport for MetalUdpControlTransport {
     }
 }
 
+/// Bare-metal polling extension for [`ControlTransport`] backends driven inside
+/// [`MetalActorCluster::poll_and_step`] (implemented by [`MetalControlTransport`]
+/// and [`MetalUdpControlTransport`]).
+pub trait MetalPollableTransport: ControlTransport {
+    /// Polls NIC ingress and drains ready control frames into the internal queue.
+    fn poll_metal_ingress(&self, now_ms: u64, now_us: u64) -> usize;
+
+    /// Pops one buffered inbound control message without blocking.
+    fn pop_metal_inbound(&self) -> Option<InboundControl>;
+}
+
+impl MetalPollableTransport for MetalUdpControlTransport {
+    fn poll_metal_ingress(&self, _now_ms: u64, _now_us: u64) -> usize {
+        self.poll_ingress()
+    }
+
+    fn pop_metal_inbound(&self) -> Option<InboundControl> {
+        self.try_pop_inbound()
+    }
+}
+
+impl MetalPollableTransport for MetalControlTransport {
+    fn poll_metal_ingress(&self, now_ms: u64, now_us: u64) -> usize {
+        self.poll_ingress(now_ms, now_us)
+    }
+
+    fn pop_metal_inbound(&self) -> Option<InboundControl> {
+        self.try_pop_inbound()
+    }
+}
+
 /// Bare-metal UEFI cluster control-plane host binding [`cluster_core::ClusterControlPlane`]
-/// and [`MetalUdpControlTransport`] directly to an [`actor_core::cluster::ControlPlaneTopologyProvider`].
+/// and any bare-metal [`ControlTransport`] ([`MetalControlTransport`] for UDP /
+/// TCP Mux / mTLS Mux / QUIC Mux, or [`MetalUdpControlTransport`]) directly to
+/// an [`actor_core::cluster::ControlPlaneTopologyProvider`].
 ///
 /// Enables [`MetalActorSystem`] and [`MetalShardRegion`] workloads on bare-metal
 /// UEFI to observe live SWIM/Raft/SBR virtual-tablet ownership over the exact
 /// same `cluster-core` state machine used on Tokio and Linux `io_uring` Glommio.
-pub struct MetalActorCluster<P: RaftStatePersistence> {
-    driver: ControlPlaneDriver<MetalUdpControlTransport, P>,
+pub struct MetalActorCluster<
+    P: RaftStatePersistence,
+    T: ControlTransport = MetalControlTransport,
+> {
+    driver: ControlPlaneDriver<T, P>,
     topology: Arc<ControlPlaneTopologyProvider>,
 }
 
-impl<P: RaftStatePersistence> fmt::Debug for MetalActorCluster<P> {
+impl<P: RaftStatePersistence, T: ControlTransport> fmt::Debug for MetalActorCluster<P, T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("MetalActorCluster")
             .field("topology", &self.topology)
@@ -264,13 +303,13 @@ impl<P: RaftStatePersistence> fmt::Debug for MetalActorCluster<P> {
     }
 }
 
-impl<P: RaftStatePersistence> MetalActorCluster<P> {
+impl<P: RaftStatePersistence, T: ControlTransport> MetalActorCluster<P, T> {
     /// Validates `transport` and `persistence` fail-closed against `plane.policy()`
     /// and binds an [`actor_core::cluster::ControlPlaneTopologyProvider`] to live
     /// topology updates.
     pub fn try_new(
         plane: ClusterControlPlane,
-        transport: MetalUdpControlTransport,
+        transport: T,
         persistence: P,
     ) -> Result<Self, DriverError> {
         let driver = ControlPlaneDriver::try_new(plane, transport, persistence)?;
@@ -305,16 +344,29 @@ impl<P: RaftStatePersistence> MetalActorCluster<P> {
         self.driver.plane_mut()
     }
 
-    /// Polls NIC ingress, feeds all received SWIM/Raft packets into `cluster-core`,
-    /// steps one periodic control tick at `now_ns`, persists Raft state strictly
-    /// before emitting wire replies, and returns any [`TabletLifecycleAction`]s.
+    /// Borrows the underlying bare-metal [`ControlTransport`].
+    #[inline]
+    #[must_use]
+    pub const fn transport(&self) -> &T {
+        self.driver.transport()
+    }
+}
+
+impl<P: RaftStatePersistence, T: MetalPollableTransport> MetalActorCluster<P, T> {
+    /// Polls NIC ingress, feeds all received SWIM/Raft/Handoff frames into
+    /// `cluster-core`, steps one periodic control tick at `now_ns`, persists
+    /// Raft state strictly before emitting wire replies, and returns any
+    /// [`TabletLifecycleAction`]s.
     pub async fn poll_and_step(
         &mut self,
         now_ns: u64,
     ) -> Result<Vec<TabletLifecycleAction>, DriverError> {
-        let _ = self.driver.transport().poll_ingress();
+        let _ = self
+            .driver
+            .transport()
+            .poll_metal_ingress(now_ns / 1_000_000, now_ns / 1_000);
         let mut lifecycle = Vec::new();
-        while let Some(msg) = self.driver.transport().try_pop_inbound() {
+        while let Some(msg) = self.driver.transport().pop_metal_inbound() {
             lifecycle.extend(self.driver.step_inbound(msg, now_ns).await?);
         }
         lifecycle.extend(self.driver.step_tick(now_ns).await?);

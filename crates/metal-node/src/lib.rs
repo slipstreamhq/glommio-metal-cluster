@@ -31,11 +31,15 @@ pub mod direct;
 pub mod pg;
 mod rss;
 pub mod service;
+pub mod transport;
 mod wal;
 
 pub use crate::service::{
     MetalAsyncService, MetalS3Client, OwnedServiceRequest, ServiceBootContext, ServiceResponse,
     run_uefi_service,
+};
+pub use crate::transport::{
+    DEFAULT_METAL_MUX_ALPN, MetalControlTransport, MetalQuicPeerConfig, MetalTransportKind,
 };
 pub use glommio_cluster_inspect::{
     ActorInspectState, AdminConfig, AdminMode, AdminRoute, ClusterInspectSnapshot, HealthInspect,
@@ -44,11 +48,11 @@ pub use glommio_metal_net::{MetalDnsResolver, rustls::ClientConfig};
 pub use glommio_metal_runtime::{boot::MetalSerial, glommio_core::sync::Semaphore};
 pub use http1_core;
 
-use alloc::{collections::BTreeMap, format, rc::Rc, string::String, sync::Arc, vec, vec::Vec};
+use alloc::{boxed::Box, collections::BTreeMap, format, rc::Rc, string::String, sync::Arc, vec, vec::Vec};
 use core::{
     cell::{Cell, RefCell},
     fmt::Write as _,
-    net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4},
+    net::IpAddr,
     panic::PanicInfo,
     sync::atomic::{AtomicBool, Ordering},
     time::Duration,
@@ -56,10 +60,11 @@ use core::{
 
 use glommio_cluster_inspect::NvmeInspect;
 pub use cluster_core::{
-    AppContext, AppOutcome, AppRequest, AppResponse, ClusterAction, ClusterBootConfig,
-    ClusterEngine, ClusterPolicy, ClusterProfile, KeyRoute, KvApp, KvPartition, LocalShardEngine,
-    MetalApp, NodeRuntimeInfo, PartitionHandle, PartitionState, PartitionedApp, ShardEffect,
-    ShardTopologySnapshot, SimAppCluster,
+    AppContext, AppOutcome, AppRequest, AppResponse, BootTransportMode, ClusterAction,
+    ClusterBootConfig, ClusterEngine, ClusterPolicy, ClusterProfile, ControlChannel,
+    ControlEnvelope, KeyRoute, KvApp, KvPartition, LocalShardEngine, MetalApp, NodeRuntimeInfo,
+    PartitionHandle, PartitionState, PartitionedApp, ShardEffect, ShardTopologySnapshot,
+    SimAppCluster,
 };
 pub use glommio_metal_drivers::IoTopologyPolicy;
 use glommio_metal_drivers::{
@@ -69,11 +74,9 @@ pub use glommio_metal_hal::uefi_abi::{Handle, Status, SystemTable};
 use glommio_metal_net::{
     ConnTimeoutConfig, HttpServerConfig, MetalAwsTokenRefresher, MetalHttpClient,
     MetalHttpClientConfig, MetalHttpRequest, MetalHttpWsServer, MetalNetStack, MetalNetWorkerSpec,
-    MetalUdpArpGuard, MetalUdpSocket, MetalWallClock, RssSteerConfig,
-    aws_credentials_to_s3_provider,
+    MetalWallClock, RssSteerConfig, aws_credentials_to_s3_provider,
     cloud_auth_core::{AwsAuthConfig, AwsCredentials, AwsCredentialsBackend, AwsCredentialsClient},
     s3_core::{ObjectStore, PutCondition, S3Client, S3CoreConfig},
-    smoltcp::wire::{IpAddress, IpEndpoint, Ipv4Address},
 };
 pub use glommio_metal_runtime::glommio_metal_shardheap::shardheap::ShardAlloc;
 use glommio_metal_runtime::{
@@ -89,7 +92,7 @@ use crate::{
         finalize_power_off,
     },
     rss::{
-        AdminResponses, Core0Cmd, ForwardDone, ForwardJob, RssCoreStats, ShardMsg,
+        AdminResponses, AppTlsServerCfg, Core0Cmd, ForwardDone, ForwardJob, RssCoreStats, ShardMsg,
         SharedAdminCache, wait_net_or_channels,
     },
     wal::ClusterWalStore,
@@ -291,15 +294,20 @@ async fn ap_entry_main<A: MetalApp>(ctx: ShardContext, shared: Arc<ClusterShared
     // Phase A: Immediately poll this core's hardware RSS NIC queue so any DHCPv4,
     // IMDSv2, S3, or SWIM/Raft frames hashed onto this queue are steered to Core 0
     // while Core 0 completes DHCPv4 + IMDSv2 bootstrap.
-    let (cfg, initial_topo) = loop {
+    let (cfg, initial_topo, app_tls) = loop {
         let polled = stack.poll_ingress();
         let (_, flush_changed) = stack.flush_egress();
-        let mut init_payload: Option<(ClusterBootConfig, Arc<ShardTopologySnapshot>)> = None;
+        type ApInitTriple = (Box<ClusterBootConfig>, Arc<ShardTopologySnapshot>, AppTlsServerCfg);
+        let mut init_payload: Option<ApInitTriple> = None;
         let mut stop = false;
         while let Some(msg) = staged_msg.take().or_else(|| shard_rx.try_recv().ok()) {
             match msg {
-                ShardMsg::Init { cfg, initial_topo } => {
-                    init_payload = Some((cfg, initial_topo));
+                ShardMsg::Init {
+                    cfg,
+                    initial_topo,
+                    app_tls,
+                } => {
+                    init_payload = Some((cfg, initial_topo, app_tls));
                     break;
                 }
                 ShardMsg::Stop => {
@@ -313,8 +321,8 @@ async fn ap_entry_main<A: MetalApp>(ctx: ShardContext, shared: Arc<ClusterShared
             publish_core_stats(&shared, shard_id, &stack, &wal, 0, 0, 0);
             return;
         }
-        if let Some(pair) = init_payload {
-            break pair;
+        if let Some(triple) = init_payload {
+            break triple;
         }
         if stack.has_rx_pending() || polled.socket_changed || flush_changed || !shard_rx.is_empty()
         {
@@ -334,7 +342,7 @@ async fn ap_entry_main<A: MetalApp>(ctx: ShardContext, shared: Arc<ClusterShared
     };
 
     // Phase B: Materialize per-core LocalShardEngine<A::Partition>, A::default(),
-    // App HTTP (:8080) listener, and cached read-only Admin HTTP (:9644) listener.
+    // App HTTP/HTTPS (:8080 / optional TLS :8443) listener, and cached Admin HTTP (:9644) listener.
     let mut app = A::default();
     let mut shard: LocalShardEngine<A::Partition> =
         LocalShardEngine::new(shard_id, shared.local_shards, (*initial_topo).clone());
@@ -344,14 +352,18 @@ async fn ap_entry_main<A: MetalApp>(ctx: ShardContext, shared: Arc<ClusterShared
         write_stall_ms: 5_000,
         ws_idle_ms: 30_000,
     };
+    let (tls_server_cfg, tls_port, tls_slots) = match app_tls {
+        Some((sc, port)) => (Some(sc), port, 8usize),
+        None => (None, 0u16, 0usize),
+    };
     let mut app_server = MetalHttpWsServer::new(
         stack.sockets_mut(),
-        None,
+        tls_server_cfg,
         HttpServerConfig {
             http_port: cfg.app_port,
-            tls_port: 0,
+            tls_port,
             http_slots: 16,
-            tls_slots: 0,
+            tls_slots,
             tcp_rx_buf_bytes: 32_768,
             tcp_tx_buf_bytes: 65_536,
             max_req_bytes: 16_384,
@@ -1046,6 +1058,7 @@ fn map_content_type(headers: &BTreeMap<String, String>) -> &'static str {
 
 async fn forward_worker_task(
     http: MetalHttpClient,
+    fwd_tls_port: Option<u16>,
     mut rx: MetalReceiver<ForwardJob>,
     reply_txs: Vec<MetalSender<ForwardDone>>,
     fwd_inflight: Rc<Cell<usize>>,
@@ -1061,7 +1074,11 @@ async fn forward_worker_task(
                 raw_path,
                 body,
             } => {
-                let url = format!("http://{owner_addr}{raw_path}");
+                let url = if let Some(tls_port) = fwd_tls_port {
+                    format!("https://{}:{tls_port}{raw_path}", owner_addr.ip())
+                } else {
+                    format!("http://{owner_addr}{raw_path}")
+                };
                 let req = MetalHttpRequest {
                     method,
                     url,
@@ -1096,27 +1113,6 @@ async fn forward_worker_task(
                 }
             }
         }
-    }
-}
-
-#[inline]
-fn to_smol_endpoint(addr: SocketAddr) -> Option<IpEndpoint> {
-    match addr {
-        SocketAddr::V4(v4) => Some(IpEndpoint::new(
-            IpAddress::Ipv4(Ipv4Address::from_octets(v4.ip().octets())),
-            v4.port(),
-        )),
-        SocketAddr::V6(_) => None,
-    }
-}
-
-#[inline]
-fn from_smol_endpoint(ep: IpEndpoint) -> Option<SocketAddr> {
-    match ep.addr {
-        IpAddress::Ipv4(v4) => Some(SocketAddr::V4(SocketAddrV4::new(
-            Ipv4Addr::from(v4.octets()),
-            ep.port,
-        ))),
     }
 }
 
@@ -1295,13 +1291,10 @@ pub unsafe fn run_uefi_app<A: MetalApp>(
             // polling secondary queues and steering any DHCPv4 replies to Core 0).
             let local_ip = acquire_dhcpv4_lease(&net, &mut watchdog, tag).await;
 
-            // Phase 2: Calibrated wall clock + WebPKI TLS 1.3 outbound HTTP client
-            // (and a plaintext peer-forwarding client sharing the same Core 0 stack).
+            // Phase 2: Calibrated wall clock + WebPKI TLS 1.3 outbound HTTP client.
             let clients = build_core0_http_clients(&net);
             let clock = clients.clock;
             let http_client = clients.http_client;
-            let fwd_http_client =
-                MetalHttpClient::new(Rc::clone(&net), MetalHttpClientConfig::new());
 
             // Phase 3: Fetch EC2 IMDSv2 user-data, AZ, and UTC clock calibration.
             let (mut cfg, imds_ok) = fetch_imds_boot_config(
@@ -1315,9 +1308,79 @@ pub unsafe fn run_uefi_app<A: MetalApp>(
             if cfg.num_shards <= 1 && local_shards > 1 {
                 cfg.num_shards = local_shards as u16;
             }
-            if let Some(ref steer) = shared_rss_steer {
-                steer.set_extra_udp_ports([cfg.swim_port, cfg.raft_port, 0, 0]);
+            if !matches!(cfg.transport_mode, BootTransportMode::Udp) && cfg.mux_port.is_none() {
+                cfg.mux_port = Some(cfg.swim_port);
             }
+
+            // Fail-closed transport + policy validation BEFORE joining or serving traffic.
+            let (transport, parsed_tls) = match MetalTransportKind::from_boot_config(&cfg, &clock)
+                .and_then(|(kind, tls_opt)| {
+                    MetalControlTransport::bind(
+                        Rc::clone(&net),
+                        local_ip,
+                        cfg.swim_port,
+                        cfg.raft_port,
+                        cfg.mux_port,
+                        kind,
+                        cfg.policy.clone(),
+                    )
+                    .map(|tr| (tr, tls_opt))
+                }) {
+                Ok(pair) => pair,
+                Err(err) => {
+                    let mut s = MetalSerial::new();
+                    let _ = writeln!(
+                        s,
+                        "[{tag}] FATAL fail-closed transport/policy validation error: {err}"
+                    );
+                    if let Some(ref mut wdt) = watchdog {
+                        wdt.disable(&pci);
+                    }
+                    for q in 1..local_shards {
+                        if let Some(tx) = bsp_shared.shard_txs.get(q) {
+                            let _ = tx.try_send(ShardMsg::Stop);
+                        }
+                    }
+                    for tx in &ap_idle_stop_txs {
+                        let _ = tx.try_send(());
+                    }
+                    return false;
+                }
+            };
+
+            if let Some(ref steer) = shared_rss_steer {
+                let mux_udp = transport.mux_udp_port().unwrap_or(0);
+                steer.set_extra_udp_ports([cfg.swim_port, cfg.raft_port, mux_udp, 0]);
+            }
+
+            let encrypt_app_fwd = parsed_tls.is_some()
+                && (cfg.tls.as_ref().is_some_and(|t| t.encrypt_app_forwarding)
+                    || cfg.policy.security.require_encryption);
+            let app_tls: Option<(Arc<glommio_metal_net::rustls::ServerConfig>, u16)> =
+                if encrypt_app_fwd {
+                    let tls_port = cfg
+                        .tls
+                        .as_ref()
+                        .and_then(|t| t.tls_app_port)
+                        .unwrap_or(8443);
+                    parsed_tls
+                        .as_ref()
+                        .map(|mtls| (Arc::clone(&mtls.server_config), tls_port))
+                } else {
+                    None
+                };
+            let fwd_tls_port = app_tls.as_ref().map(|(_, p)| *p);
+            let fwd_http_client = if let Some(mtls) = parsed_tls.as_ref().filter(|_| encrypt_app_fwd) {
+                MetalHttpClient::new(
+                    Rc::clone(&net),
+                    MetalHttpClientConfig::new()
+                        .with_tls_config(Arc::clone(&mtls.client_config))
+                        .with_tls_server_name(mtls.server_name.clone()),
+                )
+            } else {
+                MetalHttpClient::new(Rc::clone(&net), MetalHttpClientConfig::new())
+            };
+
             let node_epoch = cfg
                 .node_epoch
                 .unwrap_or_else(|| clock.unix_now_secs().max(1));
@@ -1325,11 +1388,14 @@ pub unsafe fn run_uefi_app<A: MetalApp>(
                 let mut s = MetalSerial::new();
                 let _ = writeln!(
                     s,
-                    "[{tag}] config (imds={imds_ok}): cluster={} node_id={:?} az={} shards={} voters={:?} seeds={} s3_bucket={} admin={:?}",
+                    "[{tag}] config (imds={imds_ok}): cluster={} node_id={:?} az={} shards={} transport={} policy={} tls_fwd={:?} voters={:?} seeds={} s3_bucket={} admin={:?}",
                     cfg.cluster_name,
                     cfg.node_id,
                     cfg.az,
                     local_shards,
+                    transport.capabilities().name,
+                    cfg.policy.profile_name,
+                    fwd_tls_port,
                     cfg.initial_voters,
                     cfg.seeds.len(),
                     cfg.s3_bucket,
@@ -1337,7 +1403,7 @@ pub unsafe fn run_uefi_app<A: MetalApp>(
                 );
             }
 
-            // Phase 4: Spawn Core-0 async S3 worker and cross-node HTTP forwarding worker.
+            // Phase 4: Spawn Core-0 async S3 worker and cross-node HTTP/HTTPS forwarding worker.
             let s3_client = build_s3_client(&cfg, http_client, clock.clone(), tag).await;
             let (s3_tx, s3_rx) = metal_unbounded_channel::<S3Job>();
             let (s3_done_tx, mut s3_done_rx) = metal_unbounded_channel::<S3Done>();
@@ -1350,13 +1416,14 @@ pub unsafe fn run_uefi_app<A: MetalApp>(
             let fwd_inflight = Rc::new(Cell::new(0usize));
             let fwd_worker = spawn_local(forward_worker_task(
                 fwd_http_client,
+                fwd_tls_port,
                 fwd_rx,
                 bsp_shared.reply_txs.clone(),
                 Rc::clone(&fwd_inflight),
             ));
 
             // Phase 5: Initialize generic ClusterEngine<A::Partition>, A::default(),
-            // broadcast ShardMsg::Init to AP RSS shards, and bind Core 0 sockets.
+            // broadcast ShardMsg::Init to AP RSS shards, and bind Core 0 HTTP/HTTPS sockets.
             let mut app = A::default();
             let mut engine: ClusterEngine<A::Partition> = ClusterEngine::new(
                 cfg.clone(),
@@ -1388,8 +1455,9 @@ pub unsafe fn run_uefi_app<A: MetalApp>(
             for q in 1..local_shards {
                 if let Some(tx) = bsp_shared.shard_txs.get(q) {
                     let _ = tx.try_send(ShardMsg::Init {
-                        cfg: cfg.clone(),
+                        cfg: Box::new(cfg.clone()),
                         initial_topo: Arc::clone(&initial_topo),
+                        app_tls: app_tls.clone(),
                     });
                 }
             }
@@ -1401,20 +1469,20 @@ pub unsafe fn run_uefi_app<A: MetalApp>(
                 ws_idle_ms: 30_000,
             };
 
-            let (mut swim_udp, mut raft_udp, mut app_server, mut admin_server) = {
+            let (tls_server_cfg, tls_port, tls_slots) = match app_tls {
+                Some((sc, port)) => (Some(sc), port, 8usize),
+                None => (None, 0u16, 0usize),
+            };
+            let (mut app_server, mut admin_server) = {
                 let mut st = net.borrow_mut();
-                let swim_udp = MetalUdpSocket::bind(st.sockets_mut(), cfg.swim_port, 64, 64)
-                    .expect("bind SWIM UDP socket");
-                let raft_udp = MetalUdpSocket::bind(st.sockets_mut(), cfg.raft_port, 64, 64)
-                    .expect("bind Raft UDP socket");
                 let app_server = MetalHttpWsServer::new(
                     st.sockets_mut(),
-                    None,
+                    tls_server_cfg,
                     HttpServerConfig {
                         http_port: cfg.app_port,
-                        tls_port: 0,
+                        tls_port,
                         http_slots: 16,
-                        tls_slots: 0,
+                        tls_slots,
                         tcp_rx_buf_bytes: 32_768,
                         tcp_tx_buf_bytes: 65_536,
                         max_req_bytes: 16_384,
@@ -1440,28 +1508,24 @@ pub unsafe fn run_uefi_app<A: MetalApp>(
                     )),
                     AdminMode::SharedPort | AdminMode::Disabled => None,
                 };
-                (swim_udp, raft_udp, app_server, admin_server)
+                (app_server, admin_server)
             };
 
             {
                 let mut s = MetalSerial::new();
                 let _ = writeln!(
                     s,
-                    "[{tag}] READY node={} app={} ip={local_ip} mode={io_mode} shards={local_shards} swim=:{} raft=:{} app=:{} admin={:?} s3={s3_enabled}",
+                    "[{tag}] READY node={} app={} ip={local_ip} mode={io_mode} shards={local_shards} transport={} ctrl=:{} app=:{} tls_app={:?} admin={:?} s3={s3_enabled}",
                     engine.node_id(),
                     app.service_name(),
-                    cfg.swim_port,
-                    cfg.raft_port,
+                    transport.capabilities().name,
+                    cfg.mux_port.unwrap_or(cfg.swim_port),
                     cfg.app_port,
+                    fwd_tls_port,
                     cfg.admin
                 );
             }
 
-            let mut swim_rx_batch: Vec<(SocketAddr, Vec<u8>)> = Vec::with_capacity(32);
-            let mut raft_rx_batch: Vec<(SocketAddr, Vec<u8>)> = Vec::with_capacity(32);
-            let mut swim_rx_spill: Vec<(SocketAddr, Vec<u8>)> = Vec::with_capacity(16);
-            let mut raft_rx_spill: Vec<(SocketAddr, Vec<u8>)> = Vec::with_capacity(16);
-            let mut arp_guard = MetalUdpArpGuard::new();
             let mut pending_actions: Vec<ClusterAction> = Vec::with_capacity(64);
             let mut staged_shard: Option<ShardMsg> = None;
             let mut staged_done: Option<ForwardDone> = None;
@@ -1477,34 +1541,12 @@ pub unsafe fn run_uefi_app<A: MetalApp>(
             let mut acpi_poweroff = false;
 
             loop {
-                // 1. Poll NIC ingress (including RSS-steered frames from APs) and drain SWIM + Raft UDP.
-                swim_rx_batch.clear();
-                raft_rx_batch.clear();
-                swim_rx_batch.append(&mut swim_rx_spill);
-                raft_rx_batch.append(&mut raft_rx_spill);
+                // 1. Poll NIC ingress (including RSS-steered frames from APs) and drain control transport.
                 let (polled, rx_delta, net_rx, net_tx, net_drops) = {
                     let mut st = net.borrow_mut();
                     let rx_before = st.rx_packets();
                     let polled = st.poll_ingress();
                     let rx_delta = st.rx_packets().saturating_sub(rx_before);
-                    while let Some(pkt) =
-                        swim_udp.try_recv_in_place(st.sockets_mut(), |data, ep| {
-                            from_smol_endpoint(ep).map(|sa| (sa, data.to_vec()))
-                        })
-                    {
-                        if let Some(item) = pkt {
-                            swim_rx_batch.push(item);
-                        }
-                    }
-                    while let Some(pkt) =
-                        raft_udp.try_recv_in_place(st.sockets_mut(), |data, ep| {
-                            from_smol_endpoint(ep).map(|sa| (sa, data.to_vec()))
-                        })
-                    {
-                        if let Some(item) = pkt {
-                            raft_rx_batch.push(item);
-                        }
-                    }
                     (
                         polled,
                         rx_delta,
@@ -1517,6 +1559,9 @@ pub unsafe fn run_uefi_app<A: MetalApp>(
                 let now_ns = now().as_nanos();
                 let uptime_ms = polled.uptime_ms;
                 update_crash_uptime_ms(uptime_ms);
+
+                let ctrl_rx_count =
+                    transport.drain_sockets(uptime_ms, now_ns / 1_000, rx_delta > 0) as u64;
 
                 if let Some(ref mut wdt) = watchdog
                     && uptime_ms.saturating_sub(last_wdt_ms) >= 500
@@ -1539,24 +1584,33 @@ pub unsafe fn run_uefi_app<A: MetalApp>(
                     }
                 }
 
-                // 2. Feed inbound SWIM & Raft datagrams into ClusterEngine.
-                let udp_rx_count = (swim_rx_batch.len() + raft_rx_batch.len()) as u64;
+                // 2. Feed inbound SWIM, Raft & Handoff messages into ClusterEngine.
                 pending_actions.clear();
-                for (from, raw) in swim_rx_batch.drain(..) {
-                    if let SocketAddr::V4(v4) = from {
-                        arp_guard.note_peer_alive(v4.ip().octets());
+                while let Some(msg) = transport.try_pop_inbound() {
+                    match msg.channel {
+                        ControlChannel::Swim => {
+                            pending_actions.extend(engine.on_swim_udp(
+                                msg.from_addr,
+                                &msg.payload,
+                                now_ns,
+                            ));
+                        }
+                        ControlChannel::Handoff => {
+                            pending_actions.extend(engine.on_handoff_packet(
+                                msg.from_addr,
+                                &msg.payload,
+                                now_ns,
+                            ));
+                        }
+                        ControlChannel::Raft => {
+                            pending_actions.extend(engine.on_raft_udp(
+                                msg.from_addr,
+                                &msg.payload,
+                                now_ns,
+                            ));
+                        }
+                        ControlChannel::Admin | ControlChannel::AppData => {}
                     }
-                    if raw.len() >= 5 && (raw[4] == 20 || raw[4] == 21) {
-                        pending_actions.extend(engine.on_handoff_packet(from, &raw, now_ns));
-                    } else {
-                        pending_actions.extend(engine.on_swim_udp(from, &raw, now_ns));
-                    }
-                }
-                for (from, raw) in raft_rx_batch.drain(..) {
-                    if let SocketAddr::V4(v4) = from {
-                        arp_guard.note_peer_alive(v4.ip().octets());
-                    }
-                    pending_actions.extend(engine.on_raft_udp(from, &raw, now_ns));
                 }
 
                 // 3. Drain cross-core AP commands, intra-node HttpForwards, S3 completions, and deferred replies.
@@ -1760,17 +1814,12 @@ pub unsafe fn run_uefi_app<A: MetalApp>(
                     pending_actions.extend(engine.dispatch_app_tick(&mut app, uptime_ms, cur_ns));
                 }
 
-                // 5. Execute ClusterActions (NVMe FUA durability strictly before UDP sends,
+                // 5. Execute ClusterActions (NVMe FUA durability strictly before control sends,
                 //    and InstallShardSnapshot strictly before topology broadcast).
                 let had_actions = !pending_actions.is_empty();
                 dispatch_actions(
                     &mut pending_actions,
-                    &net,
-                    &mut swim_udp,
-                    &mut raft_udp,
-                    &mut arp_guard,
-                    &mut swim_rx_spill,
-                    &mut raft_rx_spill,
+                    &transport,
                     &mut wal,
                     s3_enabled,
                     &s3_tx,
@@ -1778,6 +1827,7 @@ pub unsafe fn run_uefi_app<A: MetalApp>(
                     &bsp_shared.shard_txs,
                     &mut engine,
                     uptime_ms,
+                    now().as_nanos() / 1_000,
                 );
 
                 // Broadcast updated topology snapshot to AP RSS shards whenever topology_gen advances.
@@ -1830,7 +1880,7 @@ pub unsafe fn run_uefi_app<A: MetalApp>(
                 }
 
                 // 7. Poll Core 0 App HTTP (:8080) and Dedicated Admin HTTP (:9644) servers.
-                let scan_listeners = rx_delta > udp_rx_count;
+                let scan_listeners = rx_delta > ctrl_rx_count;
                 let wall_ms = clock.unix_now_secs().saturating_mul(1000);
                 let mut app_http_actions: Vec<ClusterAction> = Vec::new();
                 #[cfg(feature = "qemu-exit")]
@@ -1961,12 +2011,7 @@ pub unsafe fn run_uefi_app<A: MetalApp>(
                 if !app_http_actions.is_empty() {
                     dispatch_actions(
                         &mut app_http_actions,
-                        &net,
-                        &mut swim_udp,
-                        &mut raft_udp,
-                        &mut arp_guard,
-                        &mut swim_rx_spill,
-                        &mut raft_rx_spill,
+                        &transport,
                         &mut wal,
                         s3_enabled,
                         &s3_tx,
@@ -1974,6 +2019,7 @@ pub unsafe fn run_uefi_app<A: MetalApp>(
                         &bsp_shared.shard_txs,
                         &mut engine,
                         flush_ms,
+                        now().as_nanos() / 1_000,
                     );
                     let _ = net.borrow_mut().flush_egress();
                 }
@@ -1990,6 +2036,7 @@ pub unsafe fn run_uefi_app<A: MetalApp>(
                     if let Some(ref mut wdt) = watchdog {
                         wdt.disable(&pci);
                     }
+                    transport.shutdown();
                     // Drain Core-0 outbound HTTP/S3 workers BEFORE stopping AP RSS workers
                     // so any in-flight TCP reply landing on a secondary queue still steers cleanly.
                     let _ = s3_tx.try_send(S3Job::Stop);
@@ -2013,7 +2060,7 @@ pub unsafe fn run_uefi_app<A: MetalApp>(
                 let busy = rx_pending
                     || polled.socket_changed
                     || flush_changed
-                    || udp_rx_count > 0
+                    || ctrl_rx_count > 0
                     || had_async_done
                     || had_actions
                     || app_outcome.has_pending_work
@@ -2022,7 +2069,7 @@ pub unsafe fn run_uefi_app<A: MetalApp>(
                     || !core0_done_rx.is_empty()
                     || !core0_cmd_rx.is_empty();
 
-                if s3_inflight > 0 || fwd_inflight.get() > 0 {
+                if s3_inflight > 0 || fwd_inflight.get() > 0 || transport.uses_async_net_tasks() {
                     if busy {
                         yield_now().await;
                     } else {
@@ -2166,12 +2213,7 @@ fn refresh_admin_cache<P: PartitionState>(
 #[allow(clippy::too_many_arguments)]
 fn dispatch_actions<P: PartitionState>(
     actions: &mut Vec<ClusterAction>,
-    net: &Rc<RefCell<MetalNetStack<'static>>>,
-    swim_udp: &mut MetalUdpSocket,
-    raft_udp: &mut MetalUdpSocket,
-    arp_guard: &mut MetalUdpArpGuard,
-    swim_rx_spill: &mut Vec<(SocketAddr, Vec<u8>)>,
-    raft_rx_spill: &mut Vec<(SocketAddr, Vec<u8>)>,
+    transport: &MetalControlTransport,
     wal: &mut ClusterWalStore,
     s3_enabled: bool,
     s3_tx: &MetalSender<S3Job>,
@@ -2179,6 +2221,7 @@ fn dispatch_actions<P: PartitionState>(
     shard_txs: &[MetalSender<ShardMsg>],
     engine: &mut ClusterEngine<P>,
     now_ms: u64,
+    now_us: u64,
 ) {
     let mut deferred_followups: Vec<ClusterAction> = Vec::new();
     for action in actions.drain(..) {
@@ -2193,40 +2236,41 @@ fn dispatch_actions<P: PartitionState>(
             } => {
                 wal.persist_tablet_wal(tablet_id, lsn, &payload, now().as_nanos());
             }
-            ClusterAction::SendSwimUdp { to, payload }
-            | ClusterAction::SendHandoff { to, payload } => {
-                if let Some(ep) = to_smol_endpoint(to) {
-                    let mut st = net.borrow_mut();
-                    arp_guard.send_isolated(
-                        &mut st,
-                        swim_udp,
-                        ep,
-                        &payload,
-                        now_ms,
-                        |data, remote| {
-                            if let Some(sa) = from_smol_endpoint(remote) {
-                                swim_rx_spill.push((sa, data.to_vec()));
-                            }
-                        },
-                    );
-                }
+            ClusterAction::SendSwimUdp { to, payload } => {
+                let _ = transport.send_nonblocking(
+                    ControlEnvelope {
+                        channel: ControlChannel::Swim,
+                        to_node: None,
+                        to_addr: to,
+                        payload,
+                    },
+                    now_ms,
+                    now_us,
+                );
+            }
+            ClusterAction::SendHandoff { to, payload } => {
+                let _ = transport.send_nonblocking(
+                    ControlEnvelope {
+                        channel: ControlChannel::Handoff,
+                        to_node: None,
+                        to_addr: to,
+                        payload,
+                    },
+                    now_ms,
+                    now_us,
+                );
             }
             ClusterAction::SendRaftUdp { to, payload } => {
-                if let Some(ep) = to_smol_endpoint(to) {
-                    let mut st = net.borrow_mut();
-                    arp_guard.send_isolated(
-                        &mut st,
-                        raft_udp,
-                        ep,
-                        &payload,
-                        now_ms,
-                        |data, remote| {
-                            if let Some(sa) = from_smol_endpoint(remote) {
-                                raft_rx_spill.push((sa, data.to_vec()));
-                            }
-                        },
-                    );
-                }
+                let _ = transport.send_nonblocking(
+                    ControlEnvelope {
+                        channel: ControlChannel::Raft,
+                        to_node: None,
+                        to_addr: to,
+                        payload,
+                    },
+                    now_ms,
+                    now_us,
+                );
             }
             ClusterAction::RequestShardSnapshot {
                 target_core,
@@ -2340,21 +2384,16 @@ fn dispatch_actions<P: PartitionState>(
         for act in deferred_followups {
             match act {
                 ClusterAction::SendRaftUdp { to, payload } => {
-                    if let Some(ep) = to_smol_endpoint(to) {
-                        let mut st = net.borrow_mut();
-                        arp_guard.send_isolated(
-                            &mut st,
-                            raft_udp,
-                            ep,
-                            &payload,
-                            now_ms,
-                            |data, remote| {
-                                if let Some(sa) = from_smol_endpoint(remote) {
-                                    raft_rx_spill.push((sa, data.to_vec()));
-                                }
-                            },
-                        );
-                    }
+                    let _ = transport.send_nonblocking(
+                        ControlEnvelope {
+                            channel: ControlChannel::Raft,
+                            to_node: None,
+                            to_addr: to,
+                            payload,
+                        },
+                        now_ms,
+                        now_us,
+                    );
                 }
                 ClusterAction::InstallShardSnapshot {
                     target_core,

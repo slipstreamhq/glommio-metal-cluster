@@ -14,7 +14,8 @@ use std::{
 
 use cluster_core::{ClusterBootConfig, ClusterProfile, KvApp, SeedPeer};
 use glommio_cluster_glommio::{
-    GlommioClusterNodeHandle, GlommioHostConfig, GlommioTransportKind, spawn_glommio_cluster_node,
+    GlommioClusterNodeHandle, GlommioHostConfig, GlommioQuicConfig, GlommioTlsConfig,
+    GlommioTransportKind, spawn_glommio_cluster_node,
 };
 use glommio_cluster_inspect::{AdminConfig, ClusterInspectSnapshot};
 use glommio_metal_ticker_app::{TOP_TEN_SYMBOLS, TickerApp};
@@ -22,6 +23,7 @@ use http1_core::{
     Http1ResponseDecoder, ParsedUrl, encode_request_head, find_header_end, parse_content_length,
     parse_request_head,
 };
+use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair, SanType};
 
 static DIR_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -741,6 +743,396 @@ fn glommio_fail_closed_policy_and_live_ipv6_1port_tcp_mux_p2p_zero_udp_zero_s3()
 
     node4.shutdown();
     for (_, h) in nodes {
+        h.shutdown();
+    }
+}
+
+fn generate_glommio_mtls_bundle(server_name: &str) -> GlommioTlsConfig {
+    let mut ca_params = CertificateParams::new(Vec::new()).expect("ca params");
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    ca_params
+        .distinguished_name
+        .push(DnType::CommonName, "glommio-cluster-test-ca");
+    let ca_key = KeyPair::generate().expect("ca key");
+    let ca_cert = ca_params.self_signed(&ca_key).expect("ca cert");
+    let issuer = Issuer::from_params(&ca_params, &ca_key);
+
+    let mut leaf_params =
+        CertificateParams::new(vec![server_name.to_owned()]).expect("leaf params");
+    leaf_params
+        .subject_alt_names
+        .push(SanType::IpAddress(IpAddr::V6(Ipv6Addr::LOCALHOST)));
+    leaf_params
+        .subject_alt_names
+        .push(SanType::IpAddress(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+    let leaf_key = KeyPair::generate().expect("leaf key");
+    let leaf_cert = leaf_params.signed_by(&leaf_key, &issuer).expect("leaf cert");
+
+    GlommioTlsConfig::from_pem_mtls(
+        ca_cert.pem().as_bytes(),
+        leaf_cert.pem().as_bytes(),
+        leaf_key.serialize_pem().as_bytes(),
+        server_name,
+    )
+    .expect("valid glommio mtls config")
+}
+
+fn https_mtls_call(
+    addr: SocketAddr,
+    tls_cfg: &GlommioTlsConfig,
+    method: &str,
+    path: &str,
+    body: &[u8],
+) -> Result<(u16, Vec<u8>), String> {
+    let url = format!("https://{addr}{path}");
+    let parsed = ParsedUrl::parse(&url).map_err(|e| format!("{e}"))?;
+    let head = encode_request_head(method, &parsed, &[], body.len()).map_err(|e| format!("{e}"))?;
+    let mut tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(2))
+        .map_err(|e| format!("connect: {e}"))?;
+    let _ = tcp.set_read_timeout(Some(Duration::from_secs(3)));
+    let _ = tcp.set_write_timeout(Some(Duration::from_secs(3)));
+    let mut conn = rustls::ClientConnection::new(
+        Arc::clone(&tls_cfg.client_config),
+        tls_cfg.server_name.clone(),
+    )
+    .map_err(|e| format!("tls client: {e}"))?;
+    let mut stream = rustls::Stream::new(&mut conn, &mut tcp);
+    stream
+        .write_all(&head)
+        .map_err(|e| format!("write head: {e}"))?;
+    if !body.is_empty() {
+        stream
+            .write_all(body)
+            .map_err(|e| format!("write body: {e}"))?;
+    }
+    stream.flush().map_err(|e| format!("flush: {e}"))?;
+
+    let mut dec = Http1ResponseDecoder::new(method, 1024 * 1024);
+    let mut tmp = [0u8; 4096];
+    let resp = loop {
+        match stream.read(&mut tmp) {
+            Ok(0) => break dec.finish_eof().map_err(|e| format!("{e}"))?,
+            Ok(n) => {
+                if dec.feed(&tmp[..n]).map_err(|e| format!("{e}"))? {
+                    break dec.into_response().map_err(|e| format!("{e}"))?;
+                }
+            }
+            Err(e) => return Err(format!("read: {e}")),
+        }
+    };
+    Ok((resp.status, resp.body))
+}
+
+#[test]
+fn live_glommio_3node_ipv6_zero_trust_mtls_and_https_forwarding() {
+    let ip = IpAddr::V6(Ipv6Addr::LOCALHOST);
+    let tls_cfg = generate_glommio_mtls_bundle("glommio-zt.internal");
+
+    let mut ports = Vec::new();
+    let mut held = Vec::new();
+    for _ in 0..4 {
+        let l = TcpListener::bind(SocketAddr::new(ip, 0)).expect("reserve tcp port");
+        ports.push(l.local_addr().unwrap().port());
+        held.push(l);
+    }
+    drop(held);
+
+    let seeds: Vec<SeedPeer> = (0..3)
+        .map(|i| SeedPeer {
+            node_id: (i + 1) as u32,
+            swim_addr: SocketAddr::new(ip, ports[i]),
+        })
+        .collect();
+
+    let mut policy = ClusterProfile::ZeroTrustMtls.into_policy();
+    policy.topology.quarantine_grace = Duration::from_millis(800);
+
+    let mut nodes: Vec<GlommioClusterNodeHandle> = Vec::new();
+    for (i, &port) in ports.iter().enumerate().take(3) {
+        let boot = ClusterBootConfig {
+            cluster_name: String::from("glommio-zt-v6"),
+            node_id: Some((i + 1) as u32),
+            az: format!("az-{}", i + 1),
+            num_tablets: 12,
+            swim_port: port,
+            raft_port: port,
+            mux_port: Some(port),
+            app_port: 0,
+            initial_voters: vec![1, 2, 3],
+            quarantine_grace: Duration::from_millis(800),
+            admin: AdminConfig::dedicated(0, "/_glommio"),
+            seeds: seeds.clone(),
+            policy: policy.clone(),
+            ..Default::default()
+        };
+        let handle = spawn_glommio_cluster_node(
+            || KvApp,
+            GlommioHostConfig::new(boot, ip)
+                .with_transport(GlommioTransportKind::MtlsMux(tls_cfg.clone()))
+                .with_app_tls(tls_cfg.clone())
+                .with_node_epoch(1),
+        )
+        .expect("spawn glommio mtls node");
+        assert!(handle.transport_capabilities().encrypted);
+        assert!(handle.transport_capabilities().mutual_tls);
+        assert!(handle.transport_capabilities().single_port_mux);
+        assert!(!handle.transport_capabilities().uses_udp);
+        nodes.push(handle);
+    }
+
+    let admin1 = nodes[0].admin_addr().expect("admin1");
+    let app1 = nodes[0].app_addr();
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            let Some(snap) = poll_inspect(admin1) else {
+                return false;
+            };
+            snap.raft.leader_id.is_some()
+                && snap.members.len() == 3
+                && snap.members.iter().all(|m| m.status == "Alive")
+        }),
+        "3-node IPv6 Glommio ZeroTrustMtls cluster did not converge"
+    );
+
+    // PUT 16 keys via HTTPS/mTLS to node-1 (exercising encrypted cross-node mTLS forwarding!).
+    for i in 0..16 {
+        let path = format!("/kv/zt-{i}");
+        let val = format!("glommio-mtls-{i:03}");
+        let (st, _) =
+            https_mtls_call(app1, &tls_cfg, "PUT", &path, val.as_bytes()).expect("HTTPS PUT");
+        assert_eq!(st, 200);
+    }
+
+    // Boot 4th learner node over 1-port mTLS Mux and verify P2P chunked tablet migration.
+    let boot4 = ClusterBootConfig {
+        cluster_name: String::from("glommio-zt-v6"),
+        node_id: Some(4),
+        az: String::from("az-1"),
+        num_tablets: 12,
+        swim_port: ports[3],
+        raft_port: ports[3],
+        mux_port: Some(ports[3]),
+        app_port: 0,
+        initial_voters: vec![1, 2, 3],
+        quarantine_grace: Duration::from_millis(800),
+        admin: AdminConfig::dedicated(0, "/_glommio"),
+        seeds,
+        policy,
+        ..Default::default()
+    };
+    let node4 = spawn_glommio_cluster_node(
+        || KvApp,
+        GlommioHostConfig::new(boot4, ip)
+            .with_transport(GlommioTransportKind::MtlsMux(tls_cfg.clone()))
+            .with_app_tls(tls_cfg.clone())
+            .with_node_epoch(1),
+    )
+    .expect("spawn 4th glommio mtls node");
+    let admin4 = node4.admin_addr().expect("admin4");
+    let app4 = node4.app_addr();
+
+    assert!(
+        wait_until(Duration::from_secs(14), || {
+            let Some(snap) = poll_inspect(admin4) else {
+                return false;
+            };
+            let owned = snap.tablets.iter().filter(|t| t.owner_node == 4).count();
+            snap.raft.is_voter && owned >= 2 && snap.tablets.iter().all(|t| t.state == "Active")
+        }),
+        "node-4 did not complete Glommio 1-port mTLS P2P tablet migration"
+    );
+
+    for i in 0..16 {
+        let path = format!("/kv/zt-{i}");
+        let val = format!("glommio-mtls-{i:03}");
+        let (st, body) = https_mtls_call(app4, &tls_cfg, "GET", &path, &[]).expect("HTTPS GET");
+        assert_eq!(st, 200);
+        assert_eq!(body, val.as_bytes());
+    }
+
+    node4.shutdown();
+    for h in nodes {
+        h.shutdown();
+    }
+}
+
+#[test]
+fn live_glommio_3node_ipv6_quic_mesh_with_p2p_scaleout_and_rogue_rejection() {
+    let ip = IpAddr::V6(Ipv6Addr::LOCALHOST);
+    let tls_cfg = generate_glommio_mtls_bundle("glommio-quic.internal");
+    let quic_cfg = GlommioQuicConfig::from_tls_config(&tls_cfg).expect("valid quic cfg");
+    let rogue_tls = generate_glommio_mtls_bundle("glommio-quic.internal");
+    let rogue_quic = GlommioQuicConfig::from_tls_config(&rogue_tls).expect("rogue quic cfg");
+
+    // 1. Fail-closed check: ZeroTrustMtls forbids UDP so QuicMux MUST fail at startup.
+    let zt_boot = ClusterBootConfig {
+        cluster_name: String::from("glommio-quic-reject"),
+        node_id: Some(1),
+        ..Default::default()
+    }
+    .with_profile(ClusterProfile::ZeroTrustMtls);
+    let err = spawn_glommio_cluster_node(
+        || KvApp,
+        GlommioHostConfig::new(zt_boot, ip)
+            .with_transport(GlommioTransportKind::QuicMux(quic_cfg.clone())),
+    )
+    .expect_err("ZeroTrustMtls must reject QuicMux");
+    assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+
+    let mut ports = Vec::new();
+    let mut held = Vec::new();
+    for _ in 0..4 {
+        let s = UdpSocket::bind(SocketAddr::new(ip, 0)).expect("reserve udp port");
+        ports.push(s.local_addr().unwrap().port());
+        held.push(s);
+    }
+    drop(held);
+
+    let seeds: Vec<SeedPeer> = (0..3)
+        .map(|i| SeedPeer {
+            node_id: (i + 1) as u32,
+            swim_addr: SocketAddr::new(ip, ports[i]),
+        })
+        .collect();
+
+    let mut policy = ClusterProfile::QuicMesh.into_policy();
+    policy.security.require_mutual_tls = true;
+    policy.topology.quarantine_grace = Duration::from_millis(800);
+    policy.handoff.strategy = cluster_core::HandoffStrategy::DirectPeerStream {
+        max_chunk_bytes: 32 * 1024,
+    };
+
+    let mut nodes: Vec<GlommioClusterNodeHandle> = Vec::new();
+    for (i, &port) in ports.iter().enumerate().take(3) {
+        let boot = ClusterBootConfig {
+            cluster_name: String::from("glommio-quic-v6"),
+            node_id: Some((i + 1) as u32),
+            az: format!("az-{}", i + 1),
+            num_tablets: 12,
+            swim_port: port,
+            raft_port: port,
+            mux_port: Some(port),
+            app_port: 0,
+            initial_voters: vec![1, 2, 3],
+            quarantine_grace: Duration::from_millis(800),
+            admin: AdminConfig::dedicated(0, "/_glommio"),
+            seeds: seeds.clone(),
+            policy: policy.clone(),
+            ..Default::default()
+        };
+        let handle = spawn_glommio_cluster_node(
+            || KvApp,
+            GlommioHostConfig::new(boot, ip)
+                .with_transport(GlommioTransportKind::QuicMux(quic_cfg.clone()))
+                .with_node_epoch(1),
+        )
+        .expect("spawn glommio quic node");
+        assert!(handle.transport_capabilities().encrypted);
+        assert!(handle.transport_capabilities().mutual_tls);
+        assert!(handle.transport_capabilities().single_port_mux);
+        assert!(handle.transport_capabilities().uses_udp);
+        nodes.push(handle);
+    }
+
+    let admin1 = nodes[0].admin_addr().expect("admin1");
+    let app1 = nodes[0].app_addr();
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            let Some(snap) = poll_inspect(admin1) else {
+                return false;
+            };
+            snap.raft.leader_id.is_some()
+                && snap.members.len() == 3
+                && snap.members.iter().all(|m| m.status == "Alive")
+        }),
+        "3-node IPv6 Glommio QuicMesh cluster did not converge"
+    );
+
+    // Rogue node signed by a different CA MUST NOT be admitted into SWIM over QuicMux mTLS.
+    let rogue_boot = ClusterBootConfig {
+        cluster_name: String::from("glommio-quic-v6"),
+        node_id: Some(99),
+        az: String::from("az-rogue"),
+        num_tablets: 12,
+        swim_port: 0,
+        raft_port: 0,
+        mux_port: Some(0),
+        app_port: 0,
+        initial_voters: vec![1, 2, 3],
+        quarantine_grace: Duration::from_millis(800),
+        admin: AdminConfig::dedicated(0, "/_glommio"),
+        seeds: seeds.clone(),
+        policy: policy.clone(),
+        ..Default::default()
+    };
+    let rogue = spawn_glommio_cluster_node(
+        || KvApp,
+        GlommioHostConfig::new(rogue_boot, ip)
+            .with_transport(GlommioTransportKind::QuicMux(rogue_quic)),
+    )
+    .expect("spawn rogue quic node");
+    thread::sleep(Duration::from_millis(500));
+    let snap = poll_inspect(admin1).expect("inspect node1");
+    assert!(
+        !snap.members.iter().any(|m| m.node_id == 99 && m.status == "Alive"),
+        "untrusted CA peer must never join QuicMesh cluster: {snap:?}"
+    );
+    rogue.shutdown();
+
+    for i in 0..16 {
+        let path = format!("/kv/q-{i}");
+        let val = format!("glommio-quic-{i:03}");
+        let (st, _) = http_call(app1, "PUT", &path, val.as_bytes()).expect("PUT");
+        assert_eq!(st, 200);
+    }
+
+    let boot4 = ClusterBootConfig {
+        cluster_name: String::from("glommio-quic-v6"),
+        node_id: Some(4),
+        az: String::from("az-1"),
+        num_tablets: 12,
+        swim_port: ports[3],
+        raft_port: ports[3],
+        mux_port: Some(ports[3]),
+        app_port: 0,
+        initial_voters: vec![1, 2, 3],
+        quarantine_grace: Duration::from_millis(800),
+        admin: AdminConfig::dedicated(0, "/_glommio"),
+        seeds,
+        policy,
+        ..Default::default()
+    };
+    let node4 = spawn_glommio_cluster_node(
+        || KvApp,
+        GlommioHostConfig::new(boot4, ip)
+            .with_transport(GlommioTransportKind::QuicMux(quic_cfg))
+            .with_node_epoch(1),
+    )
+    .expect("spawn 4th glommio quic node");
+    let admin4 = node4.admin_addr().expect("admin4");
+    let app4 = node4.app_addr();
+
+    assert!(
+        wait_until(Duration::from_secs(14), || {
+            let Some(snap) = poll_inspect(admin4) else {
+                return false;
+            };
+            let owned = snap.tablets.iter().filter(|t| t.owner_node == 4).count();
+            snap.raft.is_voter && owned >= 2 && snap.tablets.iter().all(|t| t.state == "Active")
+        }),
+        "node-4 did not finish Glommio 1-port QuicMux P2P tablet migration"
+    );
+
+    for i in 0..16 {
+        let path = format!("/kv/q-{i}");
+        let val = format!("glommio-quic-{i:03}");
+        let (st, body) = http_call(app4, "GET", &path, &[]).expect("GET via node-4");
+        assert_eq!(st, 200);
+        assert_eq!(body, val.as_bytes());
+    }
+
+    node4.shutdown();
+    for h in nodes {
         h.shutdown();
     }
 }
