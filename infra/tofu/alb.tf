@@ -6,6 +6,7 @@ resource "aws_lb" "this" {
   name_prefix                = "gmc-"
   internal                   = false
   load_balancer_type         = "application"
+  ip_address_type            = var.enable_ipv6 ? "dualstack" : "ipv4"
   security_groups            = [aws_security_group.alb.id]
   subnets                    = aws_subnet.public[*].id
   drop_invalid_header_fields = true
@@ -45,13 +46,6 @@ resource "aws_lb_target_group" "cluster_app" {
   tags = {
     Name = "${local.name_prefix}-app-tg"
   }
-}
-
-resource "aws_lb_target_group_attachment" "cluster_app" {
-  count            = var.node_count
-  target_group_arn = aws_lb_target_group.cluster_app.arn
-  target_id        = aws_instance.cluster_node[count.index].id
-  port             = 8080
 }
 
 # Target Group 2: Tiny Flink-style observer UI instance (:9090) mounted behind

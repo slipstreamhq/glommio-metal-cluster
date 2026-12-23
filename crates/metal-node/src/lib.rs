@@ -62,9 +62,11 @@ use glommio_cluster_inspect::NvmeInspect;
 pub use cluster_core::{
     AppContext, AppOutcome, AppRequest, AppResponse, BootTransportMode, ClusterAction,
     ClusterBootConfig, ClusterEngine, ClusterPolicy, ClusterProfile, ControlChannel,
-    ControlEnvelope, KeyRoute, KvApp, KvPartition, LocalShardEngine, MetalApp, NodeRuntimeInfo,
-    PartitionHandle, PartitionState, PartitionedApp, ShardEffect, ShardTopologySnapshot,
-    SimAppCluster,
+    ControlEnvelope, KeyRoute, KvApp, KvPartition, LocalShardEngine, MembershipManifestEntry,
+    MetalApp, NodeRuntimeInfo, PartitionHandle, PartitionState, PartitionedApp, SeedPeer,
+    ShardEffect, ShardTopologySnapshot, SimAppCluster, decode_bootstrap_record,
+    decode_membership_entry, encode_bootstrap_record, encode_membership_entry,
+    filter_live_seed_peers, membership_object_key, select_bootstrap_voters,
 };
 pub use glommio_metal_drivers::IoTopologyPolicy;
 use glommio_metal_drivers::{
@@ -76,7 +78,7 @@ use glommio_metal_net::{
     MetalHttpClientConfig, MetalHttpRequest, MetalHttpWsServer, MetalNetStack, MetalNetWorkerSpec,
     MetalWallClock, RssSteerConfig, aws_credentials_to_s3_provider,
     cloud_auth_core::{AwsAuthConfig, AwsCredentials, AwsCredentialsBackend, AwsCredentialsClient},
-    s3_core::{ObjectStore, PutCondition, S3Client, S3CoreConfig},
+    s3_core::{ObjectStore, ObjectStoreError, PutCondition, S3Client, S3CoreConfig},
 };
 pub use glommio_metal_runtime::glommio_metal_shardheap::shardheap::ShardAlloc;
 use glommio_metal_runtime::{
@@ -224,7 +226,16 @@ enum S3Job {
         tablet_id: u32,
         prefix: String,
     },
-    Stop,
+    DiscoveryRefresh {
+        self_key: String,
+        self_entry: MembershipManifestEntry,
+        prefix: String,
+        ttl_secs: u64,
+        now_unix_secs: u64,
+    },
+    Stop {
+        deregister_key: Option<String>,
+    },
 }
 
 enum S3Done {
@@ -247,6 +258,7 @@ enum S3Done {
         ok: bool,
         error: Option<String>,
     },
+    DiscoveredSeeds(Vec<SeedPeer>),
 }
 
 struct ClusterShared {
@@ -928,6 +940,161 @@ async fn build_s3_client(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn metal_s3_bootstrap_discovery(
+    s3: &S3Client<
+        MetalHttpClient,
+        MetalWallClock,
+        MetalAwsTokenRefresher<MetalHttpClient, MetalWallClock>,
+    >,
+    net: &Rc<RefCell<MetalNetStack<'static>>>,
+    clock: &MetalWallClock,
+    watchdog: &mut Option<glommio_metal_drivers::I6300esbWatchdog>,
+    cfg: &mut ClusterBootConfig,
+    node_id: u32,
+    node_epoch: u64,
+    control_addr: core::net::SocketAddr,
+    app_addr: core::net::SocketAddr,
+    tag: &'static str,
+) {
+    let self_key = membership_object_key(
+        &cfg.cluster_name,
+        cfg.discovery_s3_prefix.as_deref(),
+        node_id,
+    );
+    let prefix = cfg.effective_discovery_prefix();
+    let lock_key = cfg.effective_bootstrap_lock_key();
+    let ttl_secs = cfg.discovery_ttl.as_secs().max(1);
+    let expect = cfg.bootstrap_expect.max(1) as usize;
+    let deadline_ns = now().as_nanos().saturating_add(30_000_000_000);
+
+    loop {
+        if let Some(wdt) = watchdog.as_mut() {
+            wdt.pet();
+        }
+        let now_secs = clock.unix_now_secs();
+        let self_entry = MembershipManifestEntry {
+            node_id,
+            node_epoch,
+            az: cfg.az.clone(),
+            control_addr,
+            app_addr,
+            updated_unix_secs: now_secs,
+        };
+        let _ = s3
+            .put(
+                &self_key,
+                encode_membership_entry(&self_entry),
+                PutCondition::Overwrite,
+            )
+            .await;
+
+        let mut entries = Vec::new();
+        if let Ok(objs) = s3.list_prefix(&prefix).await {
+            for obj in objs {
+                if let Ok(got) = s3.get(&obj.key).await
+                    && let Some(entry) = decode_membership_entry(&got.bytes)
+                {
+                    entries.push(entry);
+                }
+            }
+        }
+        let mut live_seeds = filter_live_seed_peers(&entries, node_id, now_secs, ttl_secs);
+
+        match s3.get(&lock_key).await {
+            Ok(got) => {
+                if let Some((voters, boot_addr)) = decode_bootstrap_record(&got.bytes) {
+                    if boot_addr != control_addr
+                        && !live_seeds.iter().any(|s| s.swim_addr == boot_addr)
+                    {
+                        live_seeds.push(SeedPeer {
+                            node_id: voters.first().copied().unwrap_or(0),
+                            swim_addr: boot_addr,
+                        });
+                    }
+                    if cfg.initial_voters.is_empty() {
+                        cfg.initial_voters = voters;
+                    }
+                    for seed in live_seeds {
+                        if !cfg
+                            .seeds
+                            .iter()
+                            .any(|s| s.node_id == seed.node_id && s.swim_addr == seed.swim_addr)
+                        {
+                            cfg.seeds.push(seed);
+                        }
+                    }
+                    let mut s = MetalSerial::new();
+                    let _ = writeln!(
+                        s,
+                        "[{tag}] S3 discovery joined existing bootstrap.lock voters={:?} seeds={}",
+                        cfg.initial_voters,
+                        cfg.seeds.len()
+                    );
+                    return;
+                }
+            }
+            Err(ObjectStoreError::NotFound(_)) => {
+                if let Some(voters) =
+                    select_bootstrap_voters(&entries, node_id, expect, now_secs, ttl_secs)
+                {
+                    let payload = encode_bootstrap_record(&voters, control_addr);
+                    match s3.put(&lock_key, payload, PutCondition::IfNotExists).await {
+                        Ok(_) => {
+                            if cfg.initial_voters.is_empty() {
+                                cfg.initial_voters = voters;
+                            }
+                            for seed in live_seeds {
+                                if !cfg.seeds.iter().any(|s| {
+                                    s.node_id == seed.node_id && s.swim_addr == seed.swim_addr
+                                }) {
+                                    cfg.seeds.push(seed);
+                                }
+                            }
+                            let mut s = MetalSerial::new();
+                            let _ = writeln!(
+                                s,
+                                "[{tag}] S3 discovery won bootstrap.lock voters={:?} seeds={}",
+                                cfg.initial_voters,
+                                cfg.seeds.len()
+                            );
+                            return;
+                        }
+                        Err(ObjectStoreError::PreconditionFailed { .. }) => {
+                            continue;
+                        }
+                        Err(_) => {}
+                    }
+                }
+            }
+            Err(_) => {}
+        }
+
+        if now().as_nanos() >= deadline_ns {
+            let mut s = MetalSerial::new();
+            let _ = writeln!(
+                s,
+                "[{tag}] S3 discovery bootstrap timed out after 30s (expect={expect}); continuing with {} seeds",
+                live_seeds.len()
+            );
+            for seed in live_seeds {
+                if !cfg
+                    .seeds
+                    .iter()
+                    .any(|s| s.node_id == seed.node_id && s.swim_addr == seed.swim_addr)
+                {
+                    cfg.seeds.push(seed);
+                }
+            }
+            return;
+        }
+        {
+            net.borrow_mut().poll();
+        }
+        sleep(Duration::from_millis(200)).await;
+    }
+}
+
 async fn s3_worker_task(
     s3: S3Client<
         MetalHttpClient,
@@ -939,7 +1106,40 @@ async fn s3_worker_task(
 ) {
     while let Some(job) = rx.recv().await {
         match job {
-            S3Job::Stop => break,
+            S3Job::Stop { deregister_key } => {
+                if let Some(key) = deregister_key {
+                    let _ = s3.delete(&key).await;
+                }
+                break;
+            }
+            S3Job::DiscoveryRefresh {
+                self_key,
+                self_entry,
+                prefix,
+                ttl_secs,
+                now_unix_secs,
+            } => {
+                let _ = s3
+                    .put(
+                        &self_key,
+                        encode_membership_entry(&self_entry),
+                        PutCondition::Overwrite,
+                    )
+                    .await;
+                let mut entries = Vec::new();
+                if let Ok(objs) = s3.list_prefix(&prefix).await {
+                    for obj in objs {
+                        if let Ok(got) = s3.get(&obj.key).await
+                            && let Some(entry) = decode_membership_entry(&got.bytes)
+                        {
+                            entries.push(entry);
+                        }
+                    }
+                }
+                let seeds =
+                    filter_live_seed_peers(&entries, self_entry.node_id, now_unix_secs, ttl_secs);
+                let _ = done_tx.try_send(S3Done::DiscoveredSeeds(seeds));
+            }
             S3Job::Put {
                 tablet_id,
                 key,
@@ -1351,6 +1551,13 @@ pub unsafe fn run_uefi_app<A: MetalApp>(
             if let Some(ref steer) = shared_rss_steer {
                 let mux_udp = transport.mux_udp_port().unwrap_or(0);
                 steer.set_extra_udp_ports([cfg.swim_port, cfg.raft_port, mux_udp, 0]);
+                if matches!(
+                    cfg.transport_mode,
+                    BootTransportMode::TcpMux | BootTransportMode::MtlsMux
+                ) && let Some(mp) = cfg.mux_port
+                {
+                    steer.set_extra_tcp_ports([mp, 0, 0, 0]);
+                }
             }
 
             let encrypt_app_fwd = parsed_tls.is_some()
@@ -1405,9 +1612,45 @@ pub unsafe fn run_uefi_app<A: MetalApp>(
 
             // Phase 4: Spawn Core-0 async S3 worker and cross-node HTTP/HTTPS forwarding worker.
             let s3_client = build_s3_client(&cfg, http_client, clock.clone(), tag).await;
+            let resolved_node_id = cfg.resolve_node_id(IpAddr::V4(local_ip));
+            let local_ctrl_addr =
+                core::net::SocketAddr::new(IpAddr::V4(local_ip), cfg.mux_port.unwrap_or(cfg.swim_port));
+            let local_app_addr = core::net::SocketAddr::new(IpAddr::V4(local_ip), cfg.app_port);
+            if cfg.s3_discovery_enabled()
+                && (cfg.initial_voters.is_empty() || cfg.seeds.is_empty())
+                && let Some(ref client) = s3_client
+            {
+                metal_s3_bootstrap_discovery(
+                    client,
+                    &net,
+                    &clock,
+                    &mut watchdog,
+                    &mut cfg,
+                    resolved_node_id,
+                    node_epoch,
+                    local_ctrl_addr,
+                    local_app_addr,
+                    tag,
+                )
+                .await;
+            }
             let (s3_tx, s3_rx) = metal_unbounded_channel::<S3Job>();
             let (s3_done_tx, mut s3_done_rx) = metal_unbounded_channel::<S3Done>();
             let s3_enabled = s3_client.is_some();
+            let s3_discovery_enabled = s3_enabled && cfg.s3_discovery_enabled();
+            let s3_discovery_self_key = s3_discovery_enabled.then(|| {
+                membership_object_key(
+                    &cfg.cluster_name,
+                    cfg.discovery_s3_prefix.as_deref(),
+                    resolved_node_id,
+                )
+            });
+            let s3_discovery_prefix =
+                s3_discovery_enabled.then(|| cfg.effective_discovery_prefix());
+            let s3_discovery_ttl_secs = cfg.discovery_ttl.as_secs().max(1);
+            let s3_discovery_refresh_ms =
+                (cfg.discovery_ttl.as_millis() as u64 / 3).clamp(1_000, 10_000);
+            let mut last_s3_discovery_ms: u64 = 0;
             let s3_worker =
                 s3_client.map(|client| spawn_local(s3_worker_task(client, s3_rx, s3_done_tx)));
             let mut s3_inflight: usize = 0;
@@ -1790,6 +2033,12 @@ pub unsafe fn run_uefi_app<A: MetalApp>(
                                 cur_ns,
                             ));
                         }
+                        S3Done::DiscoveredSeeds(seeds) => {
+                            if !seeds.is_empty() {
+                                pending_actions
+                                    .extend(engine.ingest_discovered_seeds(&seeds, cur_ns));
+                            }
+                        }
                     }
                 }
 
@@ -1812,6 +2061,38 @@ pub unsafe fn run_uefi_app<A: MetalApp>(
                     let cur_ns = now().as_nanos();
                     pending_actions.extend(engine.tick(cur_ns));
                     pending_actions.extend(engine.dispatch_app_tick(&mut app, uptime_ms, cur_ns));
+                }
+
+                // 4b. Periodic S3 dynamic membership heartbeat & seed discovery refresh.
+                if s3_discovery_enabled
+                    && s3_inflight == 0
+                    && shutdown_at_ms.is_none()
+                    && uptime_ms.saturating_sub(last_s3_discovery_ms) >= s3_discovery_refresh_ms
+                    && let (Some(self_key), Some(prefix)) =
+                        (s3_discovery_self_key.as_ref(), s3_discovery_prefix.as_ref())
+                {
+                    last_s3_discovery_ms = uptime_ms;
+                    let now_secs = clock.unix_now_secs();
+                    let self_entry = MembershipManifestEntry {
+                        node_id: engine.node_id(),
+                        node_epoch,
+                        az: cfg.az.clone(),
+                        control_addr: local_ctrl_addr,
+                        app_addr: local_app_addr,
+                        updated_unix_secs: now_secs,
+                    };
+                    if s3_tx
+                        .try_send(S3Job::DiscoveryRefresh {
+                            self_key: self_key.clone(),
+                            self_entry,
+                            prefix: prefix.clone(),
+                            ttl_secs: s3_discovery_ttl_secs,
+                            now_unix_secs: now_secs,
+                        })
+                        .is_ok()
+                    {
+                        s3_inflight = s3_inflight.saturating_add(1);
+                    }
                 }
 
                 // 5. Execute ClusterActions (NVMe FUA durability strictly before control sends,
@@ -2039,7 +2320,9 @@ pub unsafe fn run_uefi_app<A: MetalApp>(
                     transport.shutdown();
                     // Drain Core-0 outbound HTTP/S3 workers BEFORE stopping AP RSS workers
                     // so any in-flight TCP reply landing on a secondary queue still steers cleanly.
-                    let _ = s3_tx.try_send(S3Job::Stop);
+                    let _ = s3_tx.try_send(S3Job::Stop {
+                        deregister_key: s3_discovery_self_key.clone(),
+                    });
                     if let Some(task) = s3_worker {
                         task.await;
                     }

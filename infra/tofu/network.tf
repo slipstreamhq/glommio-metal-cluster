@@ -23,9 +23,10 @@ locals {
 }
 
 resource "aws_vpc" "this" {
-  cidr_block           = var.vpc_cidr
-  enable_dns_support   = true
-  enable_dns_hostnames = true
+  cidr_block                       = var.vpc_cidr
+  assign_generated_ipv6_cidr_block = var.enable_ipv6
+  enable_dns_support               = true
+  enable_dns_hostnames             = true
 
   tags = {
     Name = "${local.name_prefix}-vpc"
@@ -43,11 +44,13 @@ resource "aws_internet_gateway" "this" {
 # Public subnets host the Application Load Balancer (and the outbound-only tiny
 # observer host when NAT Gateway is omitted to keep idle demo costs near $0).
 resource "aws_subnet" "public" {
-  count                   = 3
-  vpc_id                  = aws_vpc.this.id
-  availability_zone       = local.azs[count.index]
-  cidr_block              = cidrsubnet(var.vpc_cidr, 8, count.index)
-  map_public_ip_on_launch = false
+  count                           = 3
+  vpc_id                          = aws_vpc.this.id
+  availability_zone               = local.azs[count.index]
+  cidr_block                      = cidrsubnet(var.vpc_cidr, 8, count.index)
+  ipv6_cidr_block                 = var.enable_ipv6 ? cidrsubnet(aws_vpc.this.ipv6_cidr_block, 8, count.index) : null
+  assign_ipv6_address_on_creation = var.enable_ipv6
+  map_public_ip_on_launch         = false
 
   tags = {
     Name = "${local.name_prefix}-public-${local.azs[count.index]}"
@@ -59,11 +62,13 @@ resource "aws_subnet" "public" {
 # public IPs and ZERO internet routes. S3 traffic traverses the free ($0) S3
 # VPC Gateway Endpoint on AWS's private backbone.
 resource "aws_subnet" "private" {
-  count                   = 3
-  vpc_id                  = aws_vpc.this.id
-  availability_zone       = local.azs[count.index]
-  cidr_block              = cidrsubnet(var.vpc_cidr, 8, count.index + 10)
-  map_public_ip_on_launch = false
+  count                           = 3
+  vpc_id                          = aws_vpc.this.id
+  availability_zone               = local.azs[count.index]
+  cidr_block                      = cidrsubnet(var.vpc_cidr, 8, count.index + 10)
+  ipv6_cidr_block                 = var.enable_ipv6 ? cidrsubnet(aws_vpc.this.ipv6_cidr_block, 8, count.index + 10) : null
+  assign_ipv6_address_on_creation = var.enable_ipv6
+  map_public_ip_on_launch         = false
 
   tags = {
     Name = "${local.name_prefix}-private-${local.azs[count.index]}"
@@ -77,6 +82,14 @@ resource "aws_route_table" "public" {
   route {
     cidr_block = "0.0.0.0/0"
     gateway_id = aws_internet_gateway.this.id
+  }
+
+  dynamic "route" {
+    for_each = var.enable_ipv6 ? [1] : []
+    content {
+      ipv6_cidr_block = "::/0"
+      gateway_id      = aws_internet_gateway.this.id
+    }
   }
 
   tags = {
@@ -207,6 +220,33 @@ resource "aws_vpc_security_group_ingress_rule" "cluster_raft" {
   referenced_security_group_id = aws_security_group.cluster_node.id
 }
 
+resource "aws_vpc_security_group_ingress_rule" "cluster_mux_tcp" {
+  security_group_id            = aws_security_group.cluster_node.id
+  description                  = "Intra-cluster 1-port TcpMux / MtlsMux TCP"
+  ip_protocol                  = "tcp"
+  from_port                    = 7948
+  to_port                      = 7948
+  referenced_security_group_id = aws_security_group.cluster_node.id
+}
+
+resource "aws_vpc_security_group_ingress_rule" "cluster_mux_quic" {
+  security_group_id            = aws_security_group.cluster_node.id
+  description                  = "Intra-cluster 1-port QuicMux UDP"
+  ip_protocol                  = "udp"
+  from_port                    = 7948
+  to_port                      = 7948
+  referenced_security_group_id = aws_security_group.cluster_node.id
+}
+
+resource "aws_vpc_security_group_ingress_rule" "cluster_peer_app_tls" {
+  security_group_id            = aws_security_group.cluster_node.id
+  description                  = "Intra-cluster encrypted HTTPS/mTLS VPC forwarding"
+  ip_protocol                  = "tcp"
+  from_port                    = 8443
+  to_port                      = 8443
+  referenced_security_group_id = aws_security_group.cluster_node.id
+}
+
 resource "aws_vpc_security_group_ingress_rule" "cluster_peer_app" {
   security_group_id            = aws_security_group.cluster_node.id
   description                  = "Intra-cluster app HTTP"
@@ -265,9 +305,17 @@ resource "aws_vpc_security_group_ingress_rule" "cluster_from_observer_admin" {
 
 resource "aws_vpc_security_group_egress_rule" "cluster_egress" {
   security_group_id = aws_security_group.cluster_node.id
-  description       = "Private subnet egress (VPC peers, VPC DNS, IMDSv2, and S3 Gateway Endpoint)"
+  description       = "Private subnet IPv4 egress (VPC peers, VPC DNS, IMDSv2, and S3 Gateway Endpoint)"
   ip_protocol       = "-1"
   cidr_ipv4         = "0.0.0.0/0"
+}
+
+resource "aws_vpc_security_group_egress_rule" "cluster_egress_ipv6" {
+  count             = var.enable_ipv6 ? 1 : 0
+  security_group_id = aws_security_group.cluster_node.id
+  description       = "Private subnet IPv6 egress (VPC peers and dual-stack endpoints)"
+  ip_protocol       = "-1"
+  cidr_ipv6         = "::/0"
 }
 
 resource "aws_security_group" "observer" {

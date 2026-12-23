@@ -24,7 +24,7 @@ use core::{
     cell::RefCell,
     fmt,
     future::Future,
-    net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6},
     pin::Pin,
     sync::atomic::{AtomicBool, Ordering},
     time::Duration,
@@ -41,7 +41,7 @@ use glommio_metal_net::{
     parse_pem_or_der_certs, parse_pem_or_der_private_key,
     quic_core::{ConnId, PeerAddr, QuicEvent},
     rustls_pki_types::PrivateKeyDer,
-    smoltcp::wire::{IpAddress, IpEndpoint, Ipv4Address},
+    smoltcp::wire::{IpAddress, IpEndpoint, Ipv4Address, Ipv6Address},
 };
 use glommio_metal_runtime::{
     MetalSender, metal_unbounded_channel, now, sleep, spawn_local, yield_now,
@@ -62,7 +62,10 @@ pub(crate) fn to_smol_endpoint(sa: SocketAddr) -> Option<IpEndpoint> {
             IpAddress::Ipv4(Ipv4Address::from_octets(v4.ip().octets())),
             v4.port(),
         )),
-        SocketAddr::V6(_) => None,
+        SocketAddr::V6(v6) => Some(IpEndpoint::new(
+            IpAddress::Ipv6(Ipv6Address::from_octets(v6.ip().octets())),
+            v6.port(),
+        )),
     }
 }
 
@@ -73,6 +76,12 @@ pub(crate) fn from_smol_endpoint(ep: IpEndpoint) -> Option<SocketAddr> {
             Ipv4Addr::from(v4.octets()),
             ep.port,
         ))),
+        IpAddress::Ipv6(v6) => Some(SocketAddr::V6(SocketAddrV6::new(
+            Ipv6Addr::from(v6.octets()),
+            ep.port,
+            0,
+            0,
+        ))),
     }
 }
 
@@ -80,14 +89,23 @@ pub(crate) fn from_smol_endpoint(ep: IpEndpoint) -> Option<SocketAddr> {
 fn to_quic_peer(sa: SocketAddr) -> Option<PeerAddr> {
     match sa {
         SocketAddr::V4(v4) => Some(PeerAddr::v4(v4.ip().octets(), v4.port())),
-        SocketAddr::V6(_) => None,
+        SocketAddr::V6(v6) => Some(PeerAddr::v6(v6.ip().octets(), v6.port())),
     }
 }
 
 #[inline]
 fn from_quic_peer(peer: PeerAddr) -> Option<SocketAddr> {
-    peer.as_v4()
-        .map(|oct| SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::from(oct), peer.port)))
+    if peer.is_v6 {
+        Some(SocketAddr::V6(SocketAddrV6::new(
+            Ipv6Addr::from(peer.ip),
+            peer.port,
+            0,
+            0,
+        )))
+    } else {
+        peer.as_v4()
+            .map(|oct| SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::from(oct), peer.port)))
+    }
 }
 
 /// Configuration for bare-metal 1-port QUIC v1 peer-to-peer control mux
@@ -177,7 +195,7 @@ impl MetalTransportKind {
             Self::MtlsMux(_) => TransportCapabilities::mtls_mux("metal-mtls-mux"),
             Self::QuicMux(_) => TransportCapabilities::quic_mux("metal-quic-mux", false),
         };
-        caps.supports_ipv6 = false;
+        caps.supports_ipv6 = true;
         caps
     }
 
@@ -809,9 +827,8 @@ impl MetalControlTransport {
                 shutdown,
                 ..
             } => {
-                let SocketAddr::V4(v4) = envelope.to_addr else {
-                    return Err(TransportError::Unreachable(envelope.to_addr));
-                };
+                let remote_ep = to_smol_endpoint(envelope.to_addr)
+                    .ok_or(TransportError::Unreachable(envelope.to_addr))?;
                 let lane = {
                     let mut map = peers.borrow_mut();
                     if let Some(existing) = map.get(&envelope.to_addr) {
@@ -831,8 +848,8 @@ impl MetalControlTransport {
                         let tls_bg = tls.clone();
                         let sh = Arc::clone(shutdown);
                         let crc = *with_crc;
-                        let remote_ip = Ipv4Address::from_octets(v4.ip().octets());
-                        let remote_port = v4.port();
+                        let remote_ip = remote_ep.addr;
+                        let remote_port = remote_ep.port;
                         spawn_local(metal_mux_peer_tx_loop(
                             res_bg,
                             remote_ip,
@@ -987,7 +1004,7 @@ fn pump_quic_outbound(
 #[allow(clippy::too_many_arguments)]
 async fn metal_mux_peer_tx_loop(
     resolver: MetalDnsResolver,
-    remote_ip: Ipv4Address,
+    remote_ip: IpAddress,
     remote_port: u16,
     tls: Option<MetalTlsConfig>,
     lane: Rc<TcpPeerLane>,
@@ -1014,7 +1031,7 @@ async fn metal_mux_peer_tx_loop(
             conn = None;
         }
         let local_port = resolver.alloc_ephemeral_port();
-        if let Ok(tcp) = MetalTcpStream::connect(
+        if let Ok(tcp) = MetalTcpStream::connect_ip(
             Rc::clone(resolver.stack()),
             remote_ip,
             remote_port,

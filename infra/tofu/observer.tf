@@ -1,11 +1,7 @@
 locals {
   observer_arch         = can(regex("^(t4g|c6g|c6gd|c6gn|c7g|c7gd|c7gn|c8g|m6g|m7g|r6g|r7g)\\.", var.observer_instance_type)) ? "arm64" : "x86_64"
   observer_is_burstable = can(regex("^(t3|t3a|t4g)\\.", var.observer_instance_type))
-  observer_seeds = join(",", [
-    for ni in aws_network_interface.cluster_node :
-    "http://${ni.private_ip}:${var.admin_port}"
-  ])
-  observer_s3_key = "_observer/glommio-cluster-observer-${local.observer_arch}"
+  observer_s3_key       = "_observer/glommio-cluster-observer-${local.observer_arch}"
 }
 
 data "aws_ssm_parameter" "al2023_ami" {
@@ -90,10 +86,11 @@ resource "aws_instance" "observer" {
     ExecStart=/usr/local/bin/glommio-cluster-observer \
       --listen 0.0.0.0:9090 \
       --base-path ${var.observer_base_path} \
-      --seeds ${local.observer_seeds} \
+      --admin-port ${var.admin_port} \
       --admin-prefix ${var.admin_prefix} \
       --s3-endpoint https://s3.${var.aws_region}.amazonaws.com \
       --s3-bucket ${aws_s3_bucket.checkpoints.bucket} \
+      --s3-discovery-prefix ${local.discovery_s3_prefix}/ \
       --s3-region ${var.aws_region} \
       --aws-region ${var.aws_region} \
       --aws-cluster-tag ${var.cluster_name}

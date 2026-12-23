@@ -40,10 +40,12 @@ struct ObserverArgs {
     base_path: String,
     seeds: Vec<String>,
     admin_prefix: String,
+    admin_port: u16,
     poll_ms: u64,
     s3_endpoint: Option<String>,
     s3_bucket: Option<String>,
     s3_prefix: String,
+    s3_discovery_prefix: Option<String>,
     s3_region: String,
     s3_path_style: bool,
     s3_access_key: String,
@@ -60,10 +62,12 @@ impl Default for ObserverArgs {
             base_path: String::new(),
             seeds: Vec::new(),
             admin_prefix: String::from(DEFAULT_ADMIN_PREFIX),
+            admin_port: glommio_cluster_inspect::DEFAULT_ADMIN_PORT,
             poll_ms: 350,
             s3_endpoint: None,
             s3_bucket: None,
             s3_prefix: String::from("clusters/"),
+            s3_discovery_prefix: None,
             s3_region: String::from("eu-north-1"),
             s3_path_style: true,
             s3_access_key: String::from("metaladmin"),
@@ -105,6 +109,14 @@ impl ObserverArgs {
                         cfg.admin_prefix = v.trim_end_matches('/').to_owned();
                     }
                 }
+                "--admin-port" => {
+                    if let Some(v) = it.next()
+                        && let Ok(p) = v.parse::<u16>()
+                        && p > 0
+                    {
+                        cfg.admin_port = p;
+                    }
+                }
                 "--poll-ms" => {
                     if let Some(v) = it.next()
                         && let Ok(ms) = v.parse::<u64>()
@@ -117,6 +129,13 @@ impl ObserverArgs {
                 "--s3-prefix" => {
                     if let Some(v) = it.next() {
                         cfg.s3_prefix = v;
+                    }
+                }
+                "--s3-discovery-prefix" => {
+                    if let Some(v) = it.next()
+                        && !v.trim().is_empty()
+                    {
+                        cfg.s3_discovery_prefix = Some(v);
                     }
                 }
                 "--s3-region" => {
@@ -350,6 +369,18 @@ fn run_poller(args: ObserverArgs, shared: Arc<RwLock<ObserverState>>) {
             if let Some(instances) =
                 poll_aws_ec2_instances(aws_region, args.aws_cluster_tag.as_deref())
             {
+                for inst in &instances {
+                    if inst.state == "running" && !inst.private_ip.is_empty() {
+                        let host = if !inst.public_ip.is_empty() && args.seeds.iter().any(|s| {
+                            extract_url_host(s).is_some_and(|h| h == inst.public_ip)
+                        }) {
+                            inst.public_ip.as_str()
+                        } else {
+                            inst.private_ip.as_str()
+                        };
+                        tracker.known_urls.insert(format_admin_url_for_host(host, args.admin_port));
+                    }
+                }
                 tracker.aws_instances = instances;
             }
         }
@@ -466,6 +497,28 @@ fn run_poller(args: ObserverArgs, shared: Arc<RwLock<ObserverState>>) {
             tracker.last_s3_poll = Instant::now();
             match poll_s3_bucket(ep, bucket, &args) {
                 Ok(objs) => {
+                    let disc_prefix = args.s3_discovery_prefix.as_deref();
+                    let manifest_keys: Vec<String> = objs
+                        .iter()
+                        .map(|o| &o.key)
+                        .filter(|k| {
+                            let in_scope = match disc_prefix {
+                                Some(p) => k.starts_with(p.trim_start_matches('/')),
+                                None => k.contains("/discovery/peers/"),
+                            };
+                            in_scope && k.ends_with(".txt")
+                        })
+                        .cloned()
+                        .collect();
+                    for key in manifest_keys {
+                        if let Ok(raw) = fetch_s3_object_bytes(ep, bucket, &key, &args)
+                            && let Some(entry) = cluster_core::decode_membership_entry(&raw)
+                        {
+                            tracker
+                                .known_urls
+                                .insert(admin_url_from_manifest(&entry, args.admin_port));
+                        }
+                    }
                     tracker.s3_objects = objs;
                     tracker.s3_error = None;
                 }
@@ -646,6 +699,55 @@ fn ingest_node_s3_ops(tracker: &mut PollerTracker, snap: &ClusterInspectSnapshot
         }
     }
     tracker.seen_s3_seqs.insert(key, max_seq);
+}
+
+fn format_admin_url_for_host(host: &str, admin_port: u16) -> String {
+    if host.contains(':') && !host.starts_with('[') {
+        format!("http://[{host}]:{admin_port}")
+    } else {
+        format!("http://{host}:{admin_port}")
+    }
+}
+
+fn admin_url_from_manifest(
+    entry: &cluster_core::MembershipManifestEntry,
+    admin_port: u16,
+) -> String {
+    match entry.app_addr.ip() {
+        std::net::IpAddr::V4(v4) => format!("http://{v4}:{admin_port}"),
+        std::net::IpAddr::V6(v6) => format!("http://[{v6}]:{admin_port}"),
+    }
+}
+
+fn fetch_s3_object_bytes(
+    endpoint: &str,
+    bucket: &str,
+    key: &str,
+    args: &ObserverArgs,
+) -> Result<Vec<u8>, String> {
+    if endpoint.starts_with("https://") {
+        let uri = format!("s3://{bucket}/{}", key.trim_start_matches('/'));
+        let out = Command::new("aws")
+            .args(["s3", "cp", &uri, "-", "--region", &args.s3_region])
+            .output()
+            .map_err(|e| format!("aws s3 cp failed: {e}"))?;
+        if !out.status.success() {
+            return Err(String::from_utf8_lossy(&out.stderr).trim().to_owned());
+        }
+        return Ok(out.stdout);
+    }
+    let cfg = S3CoreConfig::new(endpoint, bucket, &args.s3_access_key, &args.s3_secret_key)
+        .with_region(&args.s3_region)
+        .with_virtual_host_style(!args.s3_path_style);
+    let signer = S3RequestSigner::new(cfg).map_err(|e| format!("{e}"))?;
+    let req = signer
+        .build_signed_request(HttpMethod::GET, Some(key), &[], &[], &[])
+        .map_err(|e| format!("{e}"))?;
+    let (status, _, body) = http_request("GET", &req.url, &req.headers, &[])?;
+    if status != 200 {
+        return Err(format!("S3 GET {key} HTTP {status}"));
+    }
+    Ok(body)
 }
 
 fn poll_s3_bucket(
@@ -1278,6 +1380,39 @@ mod tests {
         assert_eq!(
             strip_base_path("/_observer", "/kv/foo"),
             BasePathMatch::NotFound
+        );
+    }
+
+    #[test]
+    fn decodes_s3_discovery_manifests_for_ipv4_and_ipv6_admin_urls() {
+        let entry_v4 = cluster_core::MembershipManifestEntry {
+            node_id: 11,
+            node_epoch: 1,
+            az: String::from("eu-north-1a"),
+            control_addr: "10.0.10.11:7948".parse().unwrap(),
+            app_addr: "10.0.10.11:8080".parse().unwrap(),
+            updated_unix_secs: 1_700_000_000,
+        };
+        let raw_v4 = cluster_core::encode_membership_entry(&entry_v4);
+        let dec_v4 = cluster_core::decode_membership_entry(&raw_v4).expect("decode v4");
+        assert_eq!(
+            admin_url_from_manifest(&dec_v4, 9644),
+            "http://10.0.10.11:9644"
+        );
+
+        let entry_v6 = cluster_core::MembershipManifestEntry {
+            node_id: 22,
+            node_epoch: 2,
+            az: String::from("eu-north-1b"),
+            control_addr: "[2001:db8::22]:7948".parse().unwrap(),
+            app_addr: "[2001:db8::22]:8080".parse().unwrap(),
+            updated_unix_secs: 1_700_000_005,
+        };
+        let raw_v6 = cluster_core::encode_membership_entry(&entry_v6);
+        let dec_v6 = cluster_core::decode_membership_entry(&raw_v6).expect("decode v6");
+        assert_eq!(
+            admin_url_from_manifest(&dec_v6, 9644),
+            "http://[2001:db8::22]:9644"
         );
     }
 }

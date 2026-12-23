@@ -7,11 +7,22 @@ cluster_name = "metal-aws-demo"
 # and restrict ALB ingress strictly to <your-ip>/32. Set explicitly for teams, CI/CD, or prod.
 allow_cidrs = []
 
-# Bare-metal UEFI cluster nodes (3 private-subnet AZs, zero public IPs).
-node_count         = 3
+# Elastic 3-AZ Auto Scaling Group for bare-metal UEFI cluster nodes (private subnets, zero public IPs).
+min_nodes          = 3
+desired_nodes      = 3
+max_nodes          = 9
+bootstrap_expect   = 3
 node_instance_type = "t3.small"
 node_arch          = "x86_64"
 use_spot           = true
+# Optional diversified Spot pools & On-Demand Raft quorum anchor:
+# on_demand_base_capacity = 1
+# spot_instance_types     = ["t3.small", "t3a.small"]
+
+# Cluster control-plane transport & Ops policy profile:
+transport_mode = "udp"         # udp | tcp-mux | mtls-mux | quic-mux
+policy_profile = "private-vpc" # private-vpc | zero-trust-mtls | quic-mesh | air-gapped | ap-stateless
+enable_ipv6    = false         # true enables VPC /56 IPv6, subnet /64s, and dual-stack ALB
 
 # Tiny observer UI instance behind the same ALB at http://<alb_dns>/_observer/
 enable_observer_instance = true
@@ -19,6 +30,6 @@ observer_instance_type   = "t3.nano"
 observer_base_path       = "/_observer"
 
 # Optional production hardening toggles:
-# acm_certificate_arn = "arn:aws:acm:eu-north-1:123456789012:certificate/..."
-# enable_waf          = true
+# acm_certificate_arn  = "arn:aws:acm:eu-north-1:123456789012:certificate/..."
+# enable_waf           = true
 # force_destroy_bucket = false

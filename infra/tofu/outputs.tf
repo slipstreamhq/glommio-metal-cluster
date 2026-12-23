@@ -23,25 +23,28 @@ output "observer_ui_url" {
 }
 
 output "cluster_ami_id" {
-  description = "Bare-metal UEFI AMI ID deployed to the private cluster nodes."
+  description = "Bare-metal UEFI AMI ID deployed to the private Auto Scaling Group."
   value       = local.effective_ami_id
 }
 
 output "s3_checkpoint_bucket" {
-  description = "Private S3 bucket storing CRC32C tablet snapshots."
+  description = "Private S3 bucket storing CRC32C tablet snapshots and dynamic discovery manifests."
   value       = aws_s3_bucket.checkpoints.bucket
 }
 
-output "cluster_nodes" {
-  description = "Private bare-metal Glommio cluster nodes (zero public IPs)."
-  value = [
-    for idx, inst in aws_instance.cluster_node : {
-      node_id     = idx + 1
-      instance_id = inst.id
-      az          = local.azs[idx % 3]
-      private_ip  = aws_network_interface.cluster_node[idx].private_ip
-    }
-  ]
+output "s3_discovery_prefix" {
+  description = "S3 prefix holding elastic membership manifests and atomic bootstrap.lock."
+  value       = "${local.discovery_s3_prefix}/"
+}
+
+output "autoscaling_group_name" {
+  description = "Name of the 3-AZ elastic Auto Scaling Group managing private bare-metal Glommio nodes."
+  value       = aws_autoscaling_group.cluster_node.name
+}
+
+output "launch_template_id" {
+  description = "EC2 Launch Template ID for rolling bare-metal UEFI AMI upgrades."
+  value       = aws_launch_template.cluster_node.id
 }
 
 output "observer_instance_id" {
@@ -49,7 +52,7 @@ output "observer_instance_id" {
   value       = var.enable_observer_instance ? aws_instance.observer[0].id : null
 }
 
-output "console_log_command" {
-  description = "AWS CLI command to inspect node-1 serial boot logs."
-  value       = "aws ec2 get-console-output --region ${var.aws_region} --instance-id ${aws_instance.cluster_node[0].id} --latest --output text"
+output "describe_nodes_command" {
+  description = "AWS CLI command to list live elastic ASG cluster instances and their private IPs."
+  value       = "aws ec2 describe-instances --region ${var.aws_region} --filters Name=tag:Cluster,Values=${var.cluster_name} Name=tag:Role,Values=cluster-node Name=instance-state-name,Values=running --query 'Reservations[].Instances[].[InstanceId,Placement.AvailabilityZone,PrivateIpAddress,Ipv6Address]' --output table"
 }

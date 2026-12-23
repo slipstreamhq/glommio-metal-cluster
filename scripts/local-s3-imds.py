@@ -181,13 +181,23 @@ def make_imds_handler(cfg: argparse.Namespace):
                 extra = ""
                 for line in getattr(cfg, "extra_user_data", []) or []:
                     extra += f"{line}\n"
+                if getattr(cfg, "s3_discovery", False):
+                    discovery_block = (
+                        f"discovery_mode=s3-manifest\n"
+                        f"bootstrap_expect={cfg.bootstrap_expect}\n"
+                        f"discovery_ttl_ms=15000\n"
+                    )
+                else:
+                    discovery_block = (
+                        f"initial_voters={cfg.initial_voters}\n"
+                        f"seeds=1@10.0.42.11:7946,2@10.0.42.12:7946,3@10.0.42.13:7946\n"
+                    )
                 user_data = (
                     f"cluster={cfg.cluster_name}\n"
                     f"node_id={node_id}\n"
                     f"az={az}\n"
                     f"num_tablets={cfg.num_tablets}\n"
-                    f"initial_voters={cfg.initial_voters}\n"
-                    f"seeds=1@10.0.42.11:7946,2@10.0.42.12:7946,3@10.0.42.13:7946\n"
+                    f"{discovery_block}"
                     f"admin_mode={cfg.admin_mode}\n"
                     f"admin_port={cfg.admin_port}\n"
                     f"admin_prefix={cfg.admin_prefix}\n"
@@ -489,6 +499,8 @@ def main():
     p.add_argument("--control-port", type=int, default=0)
     p.add_argument("--spawn-helper", default="")
     p.add_argument("--s3-dir", default="")
+    p.add_argument("--s3-discovery", action="store_true")
+    p.add_argument("--bootstrap-expect", type=int, default=3)
     p.add_argument("--extra-user-data", action="append", default=[])
     args = p.parse_args()
 

@@ -17,10 +17,11 @@ Application Load Balancer (Public Subnets across 3 AZs)
                  |                                      |
                  v                                      v
   Private Subnets (3 AZs, ZERO public IPs)     Tiny Observer Host (t3.nano Spot)
-  - 3+ bare-metal UEFI EC2 Nitro nodes         - Amazon Linux 2023, zero SSH
-  - Dedicated 8 GiB encrypted gp3 NVMe WAL     - Inbound ONLY from ALB SG (:9090)
-  - SWIM (:7946) + Raft (:7947) private mesh   - Polls private :9644, S3, EC2 API
-  - IMDSv2 required (hop limit = 1)
+  - Elastic Auto Scaling Group (Launch Tmplt)  - Amazon Linux 2023, zero SSH
+  - Mixed Spot/On-Demand + Rolling Refresh     - Inbound ONLY from ALB SG (:9090)
+  - Dedicated 8 GiB encrypted gp3 NVMe WAL     - Discovers nodes via S3 manifests + EC2 tags
+  - SWIM/Raft/1-port Mux (:7946-7948, :8443)   - Polls private :9644, S3, EC2 API
+  - Uniform zero-seed IMDSv2 user-data (hop=1) - Zero static ENIs or hardcoded IPs
                  |                                      |
                  `------------+-------------------------'
                               v
@@ -73,9 +74,9 @@ tofu apply
 
 When `tofu apply` completes, open the printed `observer_ui_url` (`http://<alb_dns>/_observer/`) in your browser.
 
-### Scale Out to 4 Nodes Declaratively
+### Scale Out Elastically to 4+ Nodes
 
-Change `node_count = 4` in `terraform.tfvars` and run `tofu apply`. Node 4 boots cold in private subnet AZ-a with `initial_voters=1,2,3`, joins as a Raft learner, receives `InstallSnapshot`, promotes to voter, and triggers two-phase S3 tablet drain rebalancing live in `/_observer/`.
+Change `desired_nodes = 4` in `terraform.tfvars` (or scale the Auto Scaling Group directly via AWS CLI/Console) and run `tofu apply`. Every node boots from the exact same `aws_launch_template` with zero hardcoded IPs, seeds, or voter lists: cold-boot nodes coordinate initial Raft voters via an atomic S3 `If-None-Match: *` `bootstrap.lock`, while scale-out nodes read `bootstrap.lock`, discover live peers from `clusters/<cluster>/discovery/peers/`, join as Raft learners, promote automatically, and trigger two-phase S3 tablet drain rebalancing live in `/_observer/`. Setting `enable_ipv6 = true` enables VPC `/56` IPv6, subnet `/64` SLAAC, and dual-stack ALB mode.
 
 ### Tear Down to `$0`
 

@@ -144,6 +144,11 @@ fn handle_mock_s3_conn(sock: &mut TcpStream, store: &MockBucket, ver: &mut u64) 
     let method = head.method.to_owned();
     let path = head.path.to_owned();
     let raw_path = head.raw_path.to_owned();
+    let if_none_match_star = head.headers_raw.lines().any(|ln| {
+        ln.split_once(':').is_some_and(|(k, v)| {
+            k.trim().eq_ignore_ascii_case("if-none-match") && v.trim() == "*"
+        })
+    });
     let mut body = raw.split_off(hdr_end + 4);
     while body.len() < cl {
         match sock.read(&mut tmp) {
@@ -161,11 +166,27 @@ fn handle_mock_s3_conn(sock: &mut TcpStream, store: &MockBucket, ver: &mut u64) 
 
     let (status, ct, etag, resp_body) = match (method.as_str(), key_opt) {
         ("PUT", Some(key)) if !key.is_empty() => {
-            *ver += 1;
-            let et = format!("etag-{ver}");
             let full_key = format!("{bucket}/{key}");
-            store.lock().unwrap().insert(full_key, (et.clone(), body));
-            ("200 OK", "application/xml", Some(et), Vec::new())
+            let mut guard = store.lock().unwrap();
+            if if_none_match_star && guard.contains_key(&full_key) {
+                (
+                    "412 Precondition Failed",
+                    "application/xml",
+                    None,
+                    b"<Error><Code>PreconditionFailed</Code><Message>object exists</Message></Error>"
+                        .to_vec(),
+                )
+            } else {
+                *ver += 1;
+                let et = format!("etag-{ver}");
+                guard.insert(full_key, (et.clone(), body));
+                ("200 OK", "application/xml", Some(et), Vec::new())
+            }
+        }
+        ("DELETE", Some(key)) if !key.is_empty() => {
+            let full_key = format!("{bucket}/{key}");
+            store.lock().unwrap().remove(&full_key);
+            ("204 No Content", "application/xml", None, Vec::new())
         }
         ("GET", Some(key)) if !key.is_empty() => {
             let full_key = format!("{bucket}/{key}");
@@ -1135,4 +1156,115 @@ fn live_glommio_3node_ipv6_quic_mesh_with_p2p_scaleout_and_rogue_rejection() {
     for h in nodes {
         h.shutdown();
     }
+}
+
+#[test]
+fn live_glommio_ipv6_dynamic_s3_discovery_cold_boot_and_elastic_scale_out_scale_in() {
+    let ip = IpAddr::V6(Ipv6Addr::LOCALHOST);
+    let s3 = MockS3Server::start(ip);
+    let s3_ep = s3.endpoint.clone();
+
+    let make_cfg = |id: u32, az: &str| {
+        let boot = ClusterBootConfig {
+            cluster_name: String::from("glommio-elastic-v6"),
+            node_id: Some(id),
+            az: String::from(az),
+            num_tablets: 12,
+            swim_port: 0,
+            raft_port: 0,
+            mux_port: Some(0),
+            app_port: 0,
+            admin: AdminConfig::dedicated(0, "/_glommio"),
+            // ZERO hardcoded initial_voters and ZERO hardcoded seeds!
+            initial_voters: Vec::new(),
+            seeds: Vec::new(),
+            s3_endpoint: s3_ep.clone(),
+            s3_bucket: String::from("glommio-elastic-bkt"),
+            s3_path_style: true,
+            discovery_s3_prefix: Some(String::from(
+                "clusters/glommio-elastic-v6/discovery/peers",
+            )),
+            bootstrap_expect: 3,
+            ..Default::default()
+        };
+        GlommioHostConfig::new(boot, ip)
+            .with_transport(GlommioTransportKind::TcpMux)
+            .with_discovery_poll_interval(Duration::from_millis(120))
+            .with_discovery_bootstrap_timeout(Duration::from_secs(10))
+    };
+
+    // Cold-boot 3 Linux io_uring Glommio nodes concurrently over IPv6 `[::1]`.
+    let (n1, n2, n3) = thread::scope(|s| {
+        let j1 = s.spawn(|| spawn_glommio_cluster_node(|| KvApp, make_cfg(1, "az-a")).expect("n1"));
+        let j2 = s.spawn(|| spawn_glommio_cluster_node(|| KvApp, make_cfg(2, "az-b")).expect("n2"));
+        let j3 = s.spawn(|| spawn_glommio_cluster_node(|| KvApp, make_cfg(3, "az-c")).expect("n3"));
+        (j1.join().unwrap(), j2.join().unwrap(), j3.join().unwrap())
+    });
+
+    assert!(
+        s3.objects
+            .lock()
+            .unwrap()
+            .contains_key("glommio-elastic-bkt/clusters/glommio-elastic-v6/discovery/peers/bootstrap.lock"),
+        "atomic bootstrap.lock must exist in S3"
+    );
+
+    let admin1 = n1.admin_addr().expect("admin1");
+    assert!(
+        wait_until(Duration::from_secs(12), || {
+            let Some(snap) = poll_inspect(admin1) else {
+                return false;
+            };
+            snap.raft.leader_id.is_some()
+                && snap.members.iter().filter(|m| m.status == "Alive").count() == 3
+                && snap.tablets.len() == 12
+        }),
+        "3-node Glommio IPv6 elastic cluster did not elect leader"
+    );
+
+    for i in 0..8 {
+        let path = format!("/kv/gk-{i}");
+        let (st, _) = http_call(n1.app_addr(), "PUT", &path, format!("gv-{i}").as_bytes())
+            .expect("PUT");
+        assert_eq!(st, 200);
+    }
+
+    // Scale out 3 -> 4 with exact same uniform zero-seed config.
+    let n4 = spawn_glommio_cluster_node(|| KvApp, make_cfg(4, "az-d")).expect("n4");
+    let admin4 = n4.admin_addr().expect("admin4");
+    assert!(
+        wait_until(Duration::from_secs(14), || {
+            let Some(snap) = poll_inspect(admin4) else {
+                return false;
+            };
+            let owned = snap
+                .tablets
+                .iter()
+                .filter(|t| t.owner_node == 4 && t.state == "Active")
+                .count();
+            snap.raft.is_voter && owned > 0 && snap.tablets.iter().all(|t| t.state == "Active")
+        }),
+        "4th Glommio elastic node did not join cluster and receive tablets"
+    );
+
+    for i in 0..8 {
+        let path = format!("/kv/gk-{i}");
+        let (st, body) = http_call(n4.app_addr(), "GET", &path, &[]).expect("GET via n4");
+        assert_eq!(st, 200);
+        assert_eq!(body, format!("gv-{i}").as_bytes());
+    }
+
+    // Clean scale-in 4 -> 3 deletes node 4's manifest from S3.
+    n4.shutdown();
+    assert!(
+        !s3.objects
+            .lock()
+            .unwrap()
+            .contains_key("glommio-elastic-bkt/clusters/glommio-elastic-v6/discovery/peers/node-0000000004.txt"),
+        "node 4 clean shutdown must delete its S3 discovery manifest"
+    );
+
+    n3.shutdown();
+    n2.shutdown();
+    n1.shutdown();
 }

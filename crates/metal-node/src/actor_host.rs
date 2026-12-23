@@ -12,7 +12,7 @@ use core::{
     cell::RefCell,
     fmt,
     future::Future,
-    net::{IpAddr, Ipv4Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     pin::Pin,
 };
 
@@ -31,7 +31,7 @@ use cluster_core::{
 };
 use glommio_metal_net::{
     MetalNetStack, MetalUdpArpGuard, MetalUdpSocket,
-    smoltcp::wire::{IpAddress, IpEndpoint, Ipv4Address},
+    smoltcp::wire::{IpAddress, IpEndpoint, Ipv4Address, Ipv6Address},
 };
 pub use glommio_metal_runtime::actor::{
     MetalActorRef, MetalActorRuntime, MetalActorSystem, MetalAmbient, MetalEventBus,
@@ -42,26 +42,27 @@ use glommio_metal_runtime::{now, yield_now};
 
 fn to_smol_endpoint(sa: SocketAddr) -> Option<IpEndpoint> {
     match sa.ip() {
-        IpAddr::V4(v4) => {
-            let o = v4.octets();
-            Some(IpEndpoint::new(
-                IpAddress::Ipv4(Ipv4Address::new(o[0], o[1], o[2], o[3])),
-                sa.port(),
-            ))
-        }
-        IpAddr::V6(_) => None,
+        IpAddr::V4(v4) => Some(IpEndpoint::new(
+            IpAddress::Ipv4(Ipv4Address::from_octets(v4.octets())),
+            sa.port(),
+        )),
+        IpAddr::V6(v6) => Some(IpEndpoint::new(
+            IpAddress::Ipv6(Ipv6Address::from_octets(v6.octets())),
+            sa.port(),
+        )),
     }
 }
 
 fn from_smol_endpoint(ep: IpEndpoint) -> Option<SocketAddr> {
     match ep.addr {
-        IpAddress::Ipv4(v4) => {
-            let o = v4.octets();
-            Some(SocketAddr::new(
-                IpAddr::V4(Ipv4Addr::new(o[0], o[1], o[2], o[3])),
-                ep.port,
-            ))
-        }
+        IpAddress::Ipv4(v4) => Some(SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::from(v4.octets())),
+            ep.port,
+        )),
+        IpAddress::Ipv6(v6) => Some(SocketAddr::new(
+            IpAddr::V6(Ipv6Addr::from(v6.octets())),
+            ep.port,
+        )),
     }
 }
 
@@ -165,7 +166,7 @@ impl MetalUdpControlTransport {
 impl ControlTransport for MetalUdpControlTransport {
     fn capabilities(&self) -> TransportCapabilities {
         let mut caps = TransportCapabilities::udp("metal-udp");
-        caps.supports_ipv6 = false;
+        caps.supports_ipv6 = true;
         caps
     }
 

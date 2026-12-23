@@ -52,8 +52,11 @@ use std::{
 use cluster_core::InboundControl;
 use cluster_core::{
     AppOutcome, AppRequest, AppResponse, ClusterAction, ClusterBootConfig, ClusterEngine,
-    ClusterPolicy, ControlChannel, ControlEnvelope, IpCidr, IpFamilyPolicy, MetalApp, MuxFrame,
-    MuxFrameDecoder, MuxOutboundQueue, NodeRuntimeInfo, TransportCapabilities, encode_mux_frame,
+    ClusterPolicy, ControlChannel, ControlEnvelope, IpCidr, IpFamilyPolicy,
+    MembershipManifestEntry, MetalApp, MuxFrame, MuxFrameDecoder, MuxOutboundQueue,
+    NodeRuntimeInfo, SeedPeer, TransportCapabilities, bootstrap_lock_key, decode_bootstrap_record,
+    decode_membership_entry, encode_bootstrap_record, encode_membership_entry, encode_mux_frame,
+    filter_live_seed_peers, membership_object_key, membership_prefix, select_bootstrap_voters,
 };
 use futures_lite::{
     future,
@@ -86,6 +89,8 @@ const MAX_HTTP_HEAD_BYTES: usize = 16 * 1024;
 const MUX_DIAL_TIMEOUT: Duration = Duration::from_secs(3);
 const MUX_RECONNECT_BACKOFF: Duration = Duration::from_millis(80);
 const MUX_OUTBOUND_QUEUE_CAP: usize = 256;
+const DEFAULT_DISCOVERY_POLL_INTERVAL: Duration = Duration::from_secs(2);
+const DEFAULT_DISCOVERY_BOOTSTRAP_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Debug)]
 pub(crate) struct PeerAddrFilter {
@@ -261,6 +266,10 @@ pub struct GlommioHostConfig {
     pub max_http_body_bytes: usize,
     /// `io_uring` submission/completion queue depth for the spawned executor (default `64`).
     pub ring_depth: usize,
+    /// Periodic S3 dynamic membership heartbeat & seed poll interval (default `2s`).
+    pub discovery_poll_interval: Duration,
+    /// Maximum wait for S3 `bootstrap_expect` peer convergence at cold boot (default `30s`).
+    pub discovery_bootstrap_timeout: Duration,
     /// Optional TLS 1.3 mTLS configuration for encrypting the app HTTP listener
     /// and transparent cross-node request forwarding (`https://`).
     #[cfg(feature = "tls")]
@@ -281,9 +290,25 @@ impl GlommioHostConfig {
             http_timeout: DEFAULT_HTTP_TIMEOUT,
             max_http_body_bytes: DEFAULT_MAX_HTTP_BODY_BYTES,
             ring_depth: 64,
+            discovery_poll_interval: DEFAULT_DISCOVERY_POLL_INTERVAL,
+            discovery_bootstrap_timeout: DEFAULT_DISCOVERY_BOOTSTRAP_TIMEOUT,
             #[cfg(feature = "tls")]
             app_tls: None,
         }
+    }
+
+    /// Overrides the periodic S3 dynamic membership poll interval.
+    #[must_use]
+    pub const fn with_discovery_poll_interval(mut self, interval: Duration) -> Self {
+        self.discovery_poll_interval = interval;
+        self
+    }
+
+    /// Overrides the cold-boot S3 `bootstrap_expect` timeout.
+    #[must_use]
+    pub const fn with_discovery_bootstrap_timeout(mut self, timeout: Duration) -> Self {
+        self.discovery_bootstrap_timeout = timeout;
+        self
     }
 
     /// Selects the control-plane transport (`Udp`, `TcpMux`, `MtlsMux`, or `QuicMux`).
@@ -1026,6 +1051,55 @@ async fn run_glommio_cluster_node_inner<A: MetalApp + 'static>(
     let priority_pct = cfg.boot.policy.transport.control_priority_reserved_pct;
     let with_crc = cfg.boot.policy.security.require_crc32c;
 
+    let discovery_cfg = cfg.boot.s3_discovery_enabled().then(|| GlommioS3DiscoveryConfig {
+        cluster_name: cfg.boot.cluster_name.clone(),
+        custom_prefix: cfg.boot.discovery_s3_prefix.clone(),
+        node_id: addrs.node_id,
+        node_epoch,
+        az: cfg.boot.az.clone(),
+        control_addr: addrs.swim_addr,
+        app_addr: addrs.app_addr,
+        ttl_secs: cfg.boot.discovery_ttl.as_secs().max(1),
+        bootstrap_expect: cfg.boot.bootstrap_expect.max(1) as usize,
+        poll_interval: cfg.discovery_poll_interval.max(Duration::from_millis(50)),
+    });
+
+    if let (Some(disc), Some(client)) = (discovery_cfg.as_ref(), s3_client.as_ref())
+        && (cfg.boot.initial_voters.is_empty() || cfg.boot.seeds.is_empty())
+    {
+        match glommio_s3_bootstrap_discovery(
+            client,
+            disc,
+            cfg.discovery_bootstrap_timeout,
+            &shutdown,
+        )
+        .await
+        {
+            Ok((voters, discovered_seeds)) => {
+                if cfg.boot.initial_voters.is_empty() {
+                    cfg.boot.initial_voters = voters;
+                }
+                for seed in discovered_seeds {
+                    if !cfg
+                        .boot
+                        .seeds
+                        .iter()
+                        .any(|s| s.node_id == seed.node_id && s.swim_addr == seed.swim_addr)
+                    {
+                        cfg.boot.seeds.push(seed);
+                    }
+                }
+            }
+            Err(err) => {
+                let io_err = io::Error::other(err);
+                if let Some(tx) = ready_tx {
+                    let _ = tx.send(Err(io::Error::new(io_err.kind(), io_err.to_string())));
+                }
+                return Err(io_err);
+            }
+        }
+    }
+
     let engine = ClusterEngine::<A::Partition>::new(
         cfg.boot.clone(),
         cfg.bind_ip,
@@ -1124,6 +1198,7 @@ async fn run_glommio_cluster_node_inner<A: MetalApp + 'static>(
             st,
             snd,
             Some(s3_tx_clone),
+            discovery_cfg,
         )));
         Some(tx)
     } else {
@@ -1665,6 +1740,126 @@ async fn mux_peer_tx_loop(
     }
 }
 
+#[derive(Clone)]
+struct GlommioS3DiscoveryConfig {
+    cluster_name: String,
+    custom_prefix: Option<String>,
+    node_id: u32,
+    node_epoch: u64,
+    az: String,
+    control_addr: SocketAddr,
+    app_addr: SocketAddr,
+    ttl_secs: u64,
+    bootstrap_expect: usize,
+    poll_interval: Duration,
+}
+
+async fn glommio_s3_publish_self(
+    client: &S3Client<GlommioS3HttpClient, GlommioS3Clock>,
+    disc: &GlommioS3DiscoveryConfig,
+) {
+    let key = membership_object_key(
+        &disc.cluster_name,
+        disc.custom_prefix.as_deref(),
+        disc.node_id,
+    );
+    let entry = MembershipManifestEntry {
+        node_id: disc.node_id,
+        node_epoch: disc.node_epoch,
+        az: disc.az.clone(),
+        control_addr: disc.control_addr,
+        app_addr: disc.app_addr,
+        updated_unix_secs: unix_now_secs(),
+    };
+    let _ = client
+        .put(&key, encode_membership_entry(&entry), PutCondition::Overwrite)
+        .await;
+}
+
+async fn glommio_s3_read_manifests(
+    client: &S3Client<GlommioS3HttpClient, GlommioS3Clock>,
+    disc: &GlommioS3DiscoveryConfig,
+) -> Vec<MembershipManifestEntry> {
+    let prefix = membership_prefix(&disc.cluster_name, disc.custom_prefix.as_deref());
+    let Ok(objs) = client.list_prefix(&prefix).await else {
+        return Vec::new();
+    };
+    let mut entries = Vec::with_capacity(objs.len());
+    for obj in objs {
+        if let Ok(got) = client.get(&obj.key).await
+            && let Some(entry) = decode_membership_entry(&got.bytes)
+        {
+            entries.push(entry);
+        }
+    }
+    entries
+}
+
+async fn glommio_s3_bootstrap_discovery(
+    client: &S3Client<GlommioS3HttpClient, GlommioS3Clock>,
+    disc: &GlommioS3DiscoveryConfig,
+    timeout: Duration,
+    shutdown: &Arc<AtomicBool>,
+) -> Result<(Vec<u32>, Vec<SeedPeer>), String> {
+    let lock_key = bootstrap_lock_key(&disc.cluster_name, disc.custom_prefix.as_deref());
+    let deadline = Instant::now() + timeout;
+    loop {
+        if shutdown.load(Ordering::Acquire) {
+            return Err(String::from("shutdown during Glommio S3 bootstrap discovery"));
+        }
+        glommio_s3_publish_self(client, disc).await;
+        let now_secs = unix_now_secs();
+        let entries = glommio_s3_read_manifests(client, disc).await;
+        let mut live_seeds =
+            filter_live_seed_peers(&entries, disc.node_id, now_secs, disc.ttl_secs);
+
+        match client.get(&lock_key).await {
+            Ok(got) => {
+                if let Some((voters, boot_addr)) = decode_bootstrap_record(&got.bytes) {
+                    if boot_addr != disc.control_addr
+                        && !live_seeds.iter().any(|s| s.swim_addr == boot_addr)
+                    {
+                        live_seeds.push(SeedPeer {
+                            node_id: voters.first().copied().unwrap_or(0),
+                            swim_addr: boot_addr,
+                        });
+                    }
+                    return Ok((voters, live_seeds));
+                }
+            }
+            Err(ObjectStoreError::NotFound(_)) => {
+                if let Some(voters) = select_bootstrap_voters(
+                    &entries,
+                    disc.node_id,
+                    disc.bootstrap_expect,
+                    now_secs,
+                    disc.ttl_secs,
+                ) {
+                    let payload = encode_bootstrap_record(&voters, disc.control_addr);
+                    match client
+                        .put(&lock_key, payload, PutCondition::IfNotExists)
+                        .await
+                    {
+                        Ok(_) => return Ok((voters, live_seeds)),
+                        Err(ObjectStoreError::PreconditionFailed { .. }) => continue,
+                        Err(_) => {}
+                    }
+                }
+            }
+            Err(_) => {}
+        }
+
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "timed out after {}ms waiting for S3 bootstrap_expect={} peers",
+                timeout.as_millis(),
+                disc.bootstrap_expect
+            ));
+        }
+        sleep(disc.poll_interval.min(Duration::from_millis(150))).await;
+    }
+}
+
 async fn s3_worker_loop<A: MetalApp>(
     client: S3Client<GlommioS3HttpClient, GlommioS3Clock>,
     rx: local_channel::LocalReceiver<S3Job>,
@@ -1672,18 +1867,74 @@ async fn s3_worker_loop<A: MetalApp>(
     state: Rc<RefCell<NodeState<A>>>,
     sender: Rc<ControlSender>,
     s3_tx: Option<Rc<LocalSender<S3Job>>>,
+    discovery: Option<GlommioS3DiscoveryConfig>,
 ) {
+    enum WorkerWake {
+        Job(Option<S3Job>),
+        Stop,
+        DiscoveryTick,
+    }
+
+    let mut next_disc_at = discovery
+        .as_ref()
+        .map(|d| Instant::now() + d.poll_interval);
+
     loop {
-        let job = future::or(
-            async { rx.recv().await },
-            async {
-                let _ = stop_rx.recv().await;
-                None
-            },
-        )
-        .await;
-        let Some(job) = job else {
-            break;
+        let wake = if let Some(deadline) = next_disc_at {
+            let wait_for = deadline.saturating_duration_since(Instant::now());
+            future::or(
+                future::or(
+                    async { WorkerWake::Job(rx.recv().await) },
+                    async {
+                        let _ = stop_rx.recv().await;
+                        WorkerWake::Stop
+                    },
+                ),
+                async {
+                    sleep(wait_for).await;
+                    WorkerWake::DiscoveryTick
+                },
+            )
+            .await
+        } else {
+            future::or(
+                async { WorkerWake::Job(rx.recv().await) },
+                async {
+                    let _ = stop_rx.recv().await;
+                    WorkerWake::Stop
+                },
+            )
+            .await
+        };
+
+        let job = match wake {
+            WorkerWake::Stop => break,
+            WorkerWake::Job(None) => break,
+            WorkerWake::Job(Some(j)) => j,
+            WorkerWake::DiscoveryTick => {
+                if let Some(ref disc) = discovery {
+                    next_disc_at = Some(Instant::now() + disc.poll_interval);
+                    glommio_s3_publish_self(&client, disc).await;
+                    let entries = glommio_s3_read_manifests(&client, disc).await;
+                    let seeds = filter_live_seed_peers(
+                        &entries,
+                        disc.node_id,
+                        unix_now_secs(),
+                        disc.ttl_secs,
+                    );
+                    if !seeds.is_empty() {
+                        let actions = {
+                            let mut st = state.borrow_mut();
+                            let now_ns = st.now_ns();
+                            st.engine.ingest_discovered_seeds(&seeds, now_ns)
+                        };
+                        if !actions.is_empty() {
+                            execute_actions(actions, &state, &sender, &s3_tx).await;
+                        }
+                    }
+                }
+                continue;
+            }
         };
 
         let started = Instant::now();
@@ -1766,6 +2017,16 @@ async fn s3_worker_loop<A: MetalApp>(
         if !actions.is_empty() {
             execute_actions(actions, &state, &sender, &s3_tx).await;
         }
+    }
+
+    // Best-effort clean deregistration from S3 discovery on graceful shutdown.
+    if let Some(ref disc) = discovery {
+        let key = membership_object_key(
+            &disc.cluster_name,
+            disc.custom_prefix.as_deref(),
+            disc.node_id,
+        );
+        let _ = client.delete(&key).await;
     }
 }
 

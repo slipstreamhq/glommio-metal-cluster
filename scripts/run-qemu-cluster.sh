@@ -21,6 +21,7 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 MODE="smoke"
 SKIP_BUILD=0
 MQ_NET=0
+S3_DISCOVERY=0
 BIN_NAME="${BIN_NAME:-glommio-metal-cluster-node}"
 UI_PORT="${UI_PORT:-9090}"
 SMP_CORES="${SMP_CORES:-2}"
@@ -37,6 +38,7 @@ while [[ $# -gt 0 ]]; do
         --interactive) MODE="interactive"; shift ;;
         --skip-build) SKIP_BUILD=1; shift ;;
         --mq) MQ_NET=1; shift ;;
+        --s3-discovery) S3_DISCOVERY=1; shift ;;
         --bin) BIN_NAME="$2"; shift 2 ;;
         --ui-port) UI_PORT="$2"; shift 2 ;;
         --smp) SMP_CORES="$2"; shift 2 ;;
@@ -157,6 +159,9 @@ PY
     if [[ "$MQ_NET" -eq 1 ]]; then
         INNER_EXTRA+=(--mq)
     fi
+    if [[ "$S3_DISCOVERY" -eq 1 ]]; then
+        INNER_EXTRA+=(--s3-discovery)
+    fi
     unshare -r -n bash "$0" \
         "--$MODE" \
         --skip-build \
@@ -275,6 +280,11 @@ inner_cleanup() {
 }
 trap inner_cleanup EXIT
 
+INFRA_EXTRA=()
+if [[ "$S3_DISCOVERY" -eq 1 ]]; then
+    INFRA_EXTRA+=(--s3-discovery --bootstrap-expect 3)
+fi
+
 echo "==> Starting local DHCPv4 + EC2 IMDSv2 + S3 + Chaos Controller daemon..."
 python3 "$ROOT_DIR/scripts/local-s3-imds.py" \
     --work-dir "$WORK_DIR" \
@@ -292,6 +302,7 @@ python3 "$ROOT_DIR/scripts/local-s3-imds.py" \
     --s3-region eu-north-1 \
     --control-port 19090 \
     --spawn-helper "$SPAWN_HELPER" \
+    "${INFRA_EXTRA[@]}" \
     >"$WORK_DIR/logs/infra.log" 2>&1 &
 DAEMON_PID=$!
 for _ in $(seq 1 50); do
@@ -333,11 +344,15 @@ if [[ "$ADMIN_MODE" == "shared" ]]; then
     EFFECTIVE_ADMIN_PORT=8080
 fi
 SEEDS="http://10.0.42.11:${EFFECTIVE_ADMIN_PORT},http://10.0.42.12:${EFFECTIVE_ADMIN_PORT},http://10.0.42.13:${EFFECTIVE_ADMIN_PORT}"
+OBSERVER_SEED_ARGS=(--seeds "$SEEDS")
+if [[ "$S3_DISCOVERY" -eq 1 ]]; then
+    OBSERVER_SEED_ARGS=(--s3-discovery-prefix "clusters/metal-demo/discovery/peers/" --admin-port "$EFFECTIVE_ADMIN_PORT")
+fi
 
 echo "==> Starting Flink-style glommio-cluster-observer on http://127.0.0.1:${UI_PORT}..."
 "$OBSERVER_BIN" \
     --listen "127.0.0.1:${UI_PORT}" \
-    --seeds "$SEEDS" \
+    "${OBSERVER_SEED_ARGS[@]}" \
     --admin-prefix "$ADMIN_PREFIX" \
     --poll-ms 300 \
     --s3-endpoint "http://10.0.42.1:9000" \
