@@ -1231,10 +1231,19 @@ fn map_status_code(code: u16) -> &'static str {
         201 => "201 Created",
         204 => "204 No Content",
         400 => "400 Bad Request",
+        401 => "401 Unauthorized",
+        403 => "403 Forbidden",
         404 => "404 Not Found",
         405 => "405 Method Not Allowed",
         409 => "409 Conflict",
+        412 => "412 Precondition Failed",
+        413 => "413 Payload Too Large",
+        422 => "422 Unprocessable Entity",
+        429 => "429 Too Many Requests",
+        500 => "500 Internal Server Error",
+        502 => "502 Bad Gateway",
         503 => "503 Service Unavailable",
+        504 => "504 Gateway Timeout",
         _ => "502 Bad Gateway",
     }
 }
@@ -1680,6 +1689,7 @@ pub unsafe fn run_uefi_app<A: MetalApp>(
             let initial_topo = Arc::new(engine.export_shard_topology());
             let mut last_broadcast_topo_gen = engine.control().topology_gen();
             let mut last_broadcast_quorum_lost = initial_topo.quorum_lost;
+            let mut last_broadcast_lease_exp = initial_topo.lease_expires_at_ns;
             let mut last_broadcast_hydrating_fp = {
                 let mut h = 0xcbf2_9ce4_8422_2325u64;
                 for &tid in &initial_topo.hydrating_tablets {
@@ -2139,10 +2149,19 @@ pub unsafe fn run_uefi_app<A: MetalApp>(
                 } else {
                     last_broadcast_hydrating_fp
                 };
+                let cur_lease_exp = engine.control().quorum_lease_expires_at_ns();
+                let lease_refresh_due = match (cur_lease_exp, last_broadcast_lease_exp) {
+                    (Some(cur), Some(prev)) => {
+                        cur.saturating_sub(prev) >= 100_000_000 || cur < prev
+                    }
+                    (None, None) => false,
+                    _ => true,
+                };
                 if local_shards > 1
                     && (engine.control().topology_gen() != last_broadcast_topo_gen
                         || cur_quorum_lost != last_broadcast_quorum_lost
-                        || cur_hydrating_fp != last_broadcast_hydrating_fp)
+                        || cur_hydrating_fp != last_broadcast_hydrating_fp
+                        || lease_refresh_due)
                 {
                     let snap = Arc::new(engine.export_shard_topology());
                     let mut all_sent = true;
@@ -2157,6 +2176,7 @@ pub unsafe fn run_uefi_app<A: MetalApp>(
                         last_broadcast_topo_gen = engine.control().topology_gen();
                         last_broadcast_quorum_lost = cur_quorum_lost;
                         last_broadcast_hydrating_fp = cur_hydrating_fp;
+                        last_broadcast_lease_exp = cur_lease_exp;
                     }
                 }
 
@@ -2544,19 +2564,36 @@ fn dispatch_actions<P: PartitionState>(
     now_ms: u64,
     now_us: u64,
 ) {
-    let mut deferred_followups: Vec<ClusterAction> = Vec::new();
-    for action in actions.drain(..) {
+    let batch: Vec<ClusterAction> = actions.drain(..).collect();
+
+    // Pass 1: durably persist Raft & tablet WAL frames BEFORE transmitting any
+    // outbound Raft RPCs (Raft Persist-Before-Send durability invariant).
+    // Fail closed: if a hardware WAL disk is present and `persist_raft_state`
+    // fails, suppress outbound `SendRaftUdp` packets for this batch.
+    let mut raft_persist_ok = true;
+    for action in &batch {
         match action {
             ClusterAction::PersistRaftState { bytes } => {
-                wal.persist_raft_state(&bytes, now().as_nanos());
+                if wal.has_local_disk() && !wal.persist_raft_state(bytes, now().as_nanos()) {
+                    raft_persist_ok = false;
+                }
             }
             ClusterAction::PersistTabletWal {
                 tablet_id,
                 lsn,
                 payload,
             } => {
-                wal.persist_tablet_wal(tablet_id, lsn, &payload, now().as_nanos());
+                let _ = wal.persist_tablet_wal(*tablet_id, *lsn, payload, now().as_nanos());
             }
+            _ => {}
+        }
+    }
+
+    // Pass 2: transmit control envelopes, shard commands, and S3 jobs.
+    let mut deferred_followups: Vec<ClusterAction> = Vec::new();
+    for action in batch {
+        match action {
+            ClusterAction::PersistRaftState { .. } | ClusterAction::PersistTabletWal { .. } => {}
             ClusterAction::SendSwimUdp { to, payload } => {
                 let _ = transport.send_nonblocking(
                     ControlEnvelope {
@@ -2582,6 +2619,9 @@ fn dispatch_actions<P: PartitionState>(
                 );
             }
             ClusterAction::SendRaftUdp { to, payload } => {
+                if !raft_persist_ok {
+                    continue;
+                }
                 let _ = transport.send_nonblocking(
                     ControlEnvelope {
                         channel: ControlChannel::Raft,

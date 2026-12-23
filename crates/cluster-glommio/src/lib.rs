@@ -548,9 +548,28 @@ struct RecoveredWalFile {
 fn open_or_recover_wal(path: &Path) -> io::Result<RecoveredWalFile> {
     if path.exists() {
         let raw = fs::read(path)?;
-        if raw.len() >= journal_core::WAL_SEGMENT_HEADER_LEN
-            && let Ok(scan) = scan_segment(&raw, DEFAULT_MAX_FRAME_BYTES, RecoveryMode::TruncateTail)
-        {
+        if !raw.is_empty() {
+            if raw.len() < journal_core::WAL_SEGMENT_HEADER_LEN {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "corrupt truncated WAL header at {} ({} bytes < {}); refusing to wipe Raft state",
+                        path.display(),
+                        raw.len(),
+                        journal_core::WAL_SEGMENT_HEADER_LEN
+                    ),
+                ));
+            }
+            let scan = scan_segment(&raw, DEFAULT_MAX_FRAME_BYTES, RecoveryMode::TruncateTail)
+                .map_err(|e| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "corrupt WAL segment at {} ({e:?}); refusing to wipe Raft state",
+                            path.display()
+                        ),
+                    )
+                })?;
             let frames = scan.frames.len() as u64;
             let valid_len = scan.valid_end_offset as u64;
             let mut max_seq = 0u64;
@@ -886,6 +905,16 @@ async fn run_glommio_cluster_node_inner<A: MetalApp + 'static>(
     }
 
     let bind_result: io::Result<BoundGlommioResources> = (|| {
+        // Open & validate WAL durability BEFORE binding OS sockets so corrupt
+        // WAL fail-closed errors return immediately without touching ports.
+        let (wal, recovered_raft) = match &cfg.data_dir {
+            Some(dir) => {
+                let (w, rec) = LocalWalStore::open(dir)?;
+                (Some(w), rec)
+            }
+            None => (None, None),
+        };
+
         let (control, swim_addr, raft_addr) = match cfg.transport.clone() {
             GlommioTransportKind::Udp => {
                 let swim_sock = Rc::new(
@@ -988,14 +1017,6 @@ async fn run_glommio_cluster_node_inner<A: MetalApp + 'static>(
             }
             AdminMode::SharedPort => (None, Some(app_addr)),
             AdminMode::Disabled => (None, None),
-        };
-
-        let (wal, recovered_raft) = match &cfg.data_dir {
-            Some(dir) => {
-                let (w, rec) = LocalWalStore::open(dir)?;
-                (Some(w), rec)
-            }
-            None => (None, None),
         };
 
         let s3_client = if cfg.boot.s3_enabled() {
@@ -1385,14 +1406,19 @@ async fn execute_actions<A: MetalApp>(
     s3_tx: &Option<Rc<LocalSender<S3Job>>>,
 ) {
     // Pass 1: persist WAL frames BEFORE emitting Raft/SWIM/Handoff envelopes.
+    // Fail closed: if Raft persistent state persistence fails, suppress outbound
+    // Raft envelopes so votes/append ACKs are never emitted without durable state.
+    let mut raft_persist_ok = true;
     {
         let mut st = state.borrow_mut();
         let now_ns = st.now_ns();
         for act in &actions {
             match act {
                 ClusterAction::PersistRaftState { bytes } => {
-                    if let Some(w) = st.wal.as_mut() {
-                        let _ = w.append_raft(bytes, now_ns);
+                    if let Some(w) = st.wal.as_mut()
+                        && w.append_raft(bytes, now_ns).is_err()
+                    {
+                        raft_persist_ok = false;
                     }
                 }
                 ClusterAction::PersistTabletWal {
@@ -1413,6 +1439,9 @@ async fn execute_actions<A: MetalApp>(
     for act in actions {
         match act.into_control_envelope() {
             Ok(env) => {
+                if !raft_persist_ok && env.channel == ControlChannel::Raft {
+                    continue;
+                }
                 if sender.send(env).await {
                     let mut st = state.borrow_mut();
                     st.tx_packets = st.tx_packets.saturating_add(1);
@@ -2397,15 +2426,20 @@ fn status_line(code: u16) -> &'static str {
         201 => "201 Created",
         204 => "204 No Content",
         400 => "400 Bad Request",
+        401 => "401 Unauthorized",
         403 => "403 Forbidden",
         404 => "404 Not Found",
         405 => "405 Method Not Allowed",
         409 => "409 Conflict",
+        412 => "412 Precondition Failed",
         413 => "413 Payload Too Large",
+        422 => "422 Unprocessable Entity",
+        429 => "429 Too Many Requests",
         500 => "500 Internal Server Error",
         502 => "502 Bad Gateway",
         503 => "503 Service Unavailable",
-        _ => "200 OK",
+        504 => "504 Gateway Timeout",
+        _ => "502 Bad Gateway",
     }
 }
 

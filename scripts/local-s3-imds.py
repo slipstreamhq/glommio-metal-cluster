@@ -489,6 +489,26 @@ def make_control_handler(work_dir: str, spawn_helper: str, fault_state: dict, fa
                 return False, (res.stderr or res.stdout).strip()
         return True, ""
 
+    def qmp_execute(nid: int, command: str) -> tuple[bool, str]:
+        qmp_path = os.path.join(pid_dir, f"node-{nid}.qmp")
+        if not os.path.exists(qmp_path):
+            return False, f"missing QMP socket {qmp_path}"
+        try:
+            qs = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            qs.settimeout(3.0)
+            qs.connect(qmp_path)
+            _ = qs.recv(4096)
+            qs.sendall(b'{"execute":"qmp_capabilities"}\n')
+            _ = qs.recv(4096)
+            qs.sendall((json.dumps({"execute": command}) + "\n").encode())
+            reply = qs.recv(4096).decode(errors="replace")
+            qs.close()
+            if '"error"' in reply:
+                return False, reply.strip()
+            return True, reply.strip()
+        except OSError as exc:
+            return False, str(exc)
+
     class ControlHandler(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
@@ -570,6 +590,20 @@ def make_control_handler(work_dir: str, spawn_helper: str, fault_state: dict, fa
                     self._send(200, {"ok": True, "action": "heal", "node_id": nid, "partitioned": cur})
                 else:
                     self._send(500, {"error": err})
+            elif action == "pause":
+                ok, detail = qmp_execute(nid, "stop")
+                if ok:
+                    print(f"[control] QMP STOP (vCPU freeze) node-{nid}", flush=True)
+                    self._send(200, {"ok": True, "action": "pause", "node_id": nid})
+                else:
+                    self._send(500, {"error": detail})
+            elif action == "resume":
+                ok, detail = qmp_execute(nid, "cont")
+                if ok:
+                    print(f"[control] QMP CONT (vCPU resume) node-{nid}", flush=True)
+                    self._send(200, {"ok": True, "action": "resume", "node_id": nid})
+                else:
+                    self._send(500, {"error": detail})
             elif action == "kill":
                 if os.path.isfile(pid_file):
                     try:

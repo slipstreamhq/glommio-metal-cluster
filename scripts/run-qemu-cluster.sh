@@ -444,7 +444,7 @@ if [[ "$MODE" == "chaos" ]]; then
     #            the full live HTTP history + fast ACPI S5 shutdown
     # -----------------------------------------------------------------------
     python3 - "$UI_PORT" "$ADMIN_MODE" "$ADMIN_PORT" "$ADMIN_PREFIX" "$WORK_DIR" "$MQ_NET" "$SMP_CORES" <<'PY'
-import json, os, socket, sys, time, urllib.error, urllib.request
+import concurrent.futures, json, os, socket, sys, time, urllib.error, urllib.request
 
 ui_port = int(sys.argv[1])
 admin_mode = sys.argv[2]
@@ -456,10 +456,11 @@ smp_cores = int(sys.argv[7])
 eff_admin_port = 8080 if admin_mode == "shared" else admin_port
 obs_base = f"http://127.0.0.1:{ui_port}"
 ctrl_base = "http://127.0.0.1:19090"
-node_ips = {1: "10.0.42.11", 2: "10.0.42.12", 3: "10.0.42.13", 4: "10.0.42.14"}
+node_ips = {1: "10.0.42.11", 2: "10.0.42.12", 3: "10.0.42.13", 4: "10.0.42.14", 5: "10.0.42.15"}
 
 t0_ns = time.monotonic_ns()
-history = []  # list of (key, inv_ns, cmp_ns, kind, val_or_none, outcome)
+history = []      # list of (key, inv_ns, cmp_ns, kind, val_or_tuple, outcome)
+set_history = []  # list of (key, inv_ns, cmp_ns, kind, val_or_list, outcome)
 
 def now_ns() -> int:
     return time.monotonic_ns() - t0_ns
@@ -481,7 +482,7 @@ def fetch_node_cluster(nid: int):
         pass
     return None
 
-def dump_diag(nids=(1, 2, 3, 4)):
+def dump_diag(nids=(1, 2, 3, 4, 5)):
     for nid in nids:
         s = fetch_node_cluster(nid)
         if s:
@@ -492,7 +493,7 @@ def dump_diag(nids=(1, 2, 3, 4)):
             )
             for ev in s.get("events", [])[-20:]:
                 print(f"  [{ev['uptime_ms']}ms] ({ev['kind']}) {ev['message']}", file=sys.stderr)
-    for fn in ("infra.log", "node-1.serial.log", "node-2.serial.log", "node-3.serial.log", "node-4.serial.log"):
+    for fn in ("infra.log", "node-1.serial.log", "node-2.serial.log", "node-3.serial.log", "node-4.serial.log", "node-5.serial.log"):
         lp = os.path.join(work_dir, "logs", fn)
         if os.path.isfile(lp):
             print(f"=== {fn} (tail) ===", file=sys.stderr)
@@ -559,12 +560,52 @@ def check_wing_gong_linearizability(ops):
                     elif kind == "get" and outcome == "get_ok":
                         if val in vals:
                             reachable.setdefault(nxt, set()).add(val)
+                    elif kind == "cas" and outcome == "cas_ok":
+                        exp_v, new_v = val
+                        if exp_v in vals:
+                            reachable.setdefault(nxt, set()).add(new_v)
+                    elif kind == "cas" and outcome == "cas_failed":
+                        exp_v, _ = val
+                        for cur_v in vals:
+                            if cur_v != exp_v:
+                                reachable.setdefault(nxt, set()).add(cur_v)
             full = (1 << m) - 1
             next_vals = reachable.get(full)
             if not next_vals:
                 raise AssertionError(f"LINEARIZABILITY VIOLATION on key={key} in segment={seg}")
             state_values = next_vals
             seg_start = seg_end
+    return len(ops)
+
+def check_set_monotonicity(ops):
+    """Exact Jepsen Set-Append checker: zero phantom elements, zero lost acked appends, monotonic reads."""
+    by_key = {}
+    for op in ops:
+        by_key.setdefault(op[0], []).append(op)
+    for key, kops in by_key.items():
+        attempted = set()
+        acked = []
+        reads = []
+        for _, inv, cmp_t, kind, val, outcome in kops:
+            if kind == "append" and outcome == "append_ok":
+                attempted.add(val)
+                acked.append((val, cmp_t))
+            elif kind == "read" and outcome == "read_ok":
+                s = set(val)
+                for e in s:
+                    if e not in attempted:
+                        raise AssertionError(f"SET PHANTOM ELEMENT {e!r} on {key}")
+                reads.append((inv, cmp_t, s))
+        for elem, a_cmp in acked:
+            for r_inv, _, r_set in reads:
+                if a_cmp < r_inv and elem not in r_set:
+                    raise AssertionError(f"SET LOST APPEND {elem!r} on {key}")
+        for _, r1_cmp, s1 in reads:
+            for r2_inv, _, s2 in reads:
+                if r1_cmp < r2_inv:
+                    missing = s1 - s2
+                    if missing:
+                        raise AssertionError(f"SET ROLLBACK on {key}: disappeared {missing}")
     return len(ops)
 
 print("==> [Chaos 1/5] Waiting for 3 bare-metal UEFI VMs to elect Raft leader & apply Noop...")
@@ -599,6 +640,27 @@ for i, k in enumerate(keys):
     assert code == 200, f"baseline PUT {k} failed: {code} {body!r}"
     history.append((k, inv, cmp_t, "put", val, "put_ok"))
 
+# Baseline atomic CAS registers (cas-00, cas-01) + Set-Append (chaos-set)!
+for ck, init_v in (("cas-00", "cas-v1-00"), ("cas-01", "cas-v1-01")):
+    inv = now_ns()
+    code, body = http_req("PUT", f"http://{node_ips[1]}:8080/kv/{ck}?cas=__absent__", init_v.encode())
+    cmp_t = now_ns()
+    assert code == 200, f"baseline CAS {ck} failed: {code} {body!r}"
+    history.append((ck, inv, cmp_t, "cas", (None, init_v), "cas_ok"))
+    # Verify stale CAS returns 412 Precondition Failed even across forwarded nodes!
+    inv2 = now_ns()
+    code2, body2 = http_req("PUT", f"http://{node_ips[2]}:8080/kv/{ck}?cas=__absent__", b"dup")
+    cmp2 = now_ns()
+    assert code2 == 412, f"duplicate CAS {ck} must return 412, got {code2} {body2!r}"
+    history.append((ck, inv2, cmp2, "cas", (None, "dup"), "cas_failed"))
+
+for elem in ("e-init-0", "e-init-1"):
+    inv = now_ns()
+    code, body = http_req("POST", f"http://{node_ips[1]}:8080/append/chaos-set", elem.encode())
+    cmp_t = now_ns()
+    assert code == 200, f"baseline append {elem} failed: {code} {body!r}"
+    set_history.append(("chaos-set", inv, cmp_t, "append", elem, "append_ok"))
+
 for nid in (1, 2, 3):
     c, _ = http_req("POST", f"http://{node_ips[nid]}:8080/checkpoint", b"")
     assert c == 200, f"checkpoint node-{nid} returned {c}"
@@ -607,7 +669,7 @@ wait_cond(
     15.0,
     lambda: len(json.loads(http_req("GET", f"{obs_base}/api/state")[1]).get("s3_objects", [])) >= 6,
 )
-print("    16 baseline KV keys written and flushed to S3 checkpoints")
+print("    16 KV keys + 2 CAS registers + Set-Append written and flushed to S3 checkpoints")
 
 print(f"==> [Chaos 2/5] L2 bridge-partitioning LIVE Raft leader node-{victim} (VM stays running!)...")
 p_code, p_body = http_req("POST", f"{ctrl_base}/partition/{victim}", b"")
@@ -626,12 +688,18 @@ for k in keys:
     )
     history.append((k, inv, cmp_t, "put", "STALE_MINORITY_WRITE", "rejected"))
 
+inv_c = now_ns()
+c_code, c_body = http_req("PUT", f"http://{node_ips[victim]}:8080/kv/cas-00?cas=cas-v1-00", b"STALE_CAS")
+cmp_c = now_ns()
+assert c_code == 503, f"isolated live leader node-{victim} accepted CAS with HTTP {c_code}: {c_body!r}"
+history.append(("cas-00", inv_c, cmp_c, "cas", ("cas-v1-00", "STALE_CAS"), "rejected"))
+
 inv_g = now_ns()
 g_code, g_body = http_req("GET", f"http://{node_ips[victim]}:8080/kv/{keys[0]}")
 cmp_g = now_ns()
 assert g_code == 503, f"isolated live leader node-{victim} served stale GET with HTTP {g_code}: {g_body!r}"
 history.append((keys[0], inv_g, cmp_g, "get", None, "rejected"))
-print(f"    Fail-closed fencing VERIFIED: isolated live leader node-{victim} rejected all 16 PUTs + GET with 503 quorum_lost")
+print(f"    Fail-closed fencing VERIFIED: isolated live leader node-{victim} rejected all 16 PUTs + CAS + GET with 503 quorum_lost")
 
 def check_majority_failover():
     first = None
@@ -664,11 +732,23 @@ for i, k in enumerate(keys):
     assert code2 == 200, (k, code2, body2)
     history.append((k, inv2, cmp2, "put", v2, "put_ok"))
 
+inv_cas = now_ns()
+cc, cb = http_req("PUT", f"http://{node_ips[maj_a]}:8080/kv/cas-00?cas=cas-v1-00", b"cas-v2-00")
+cmp_cas = now_ns()
+assert cc == 200, f"majority CAS cas-00 failed: {cc} {cb!r}"
+history.append(("cas-00", inv_cas, cmp_cas, "cas", ("cas-v1-00", "cas-v2-00"), "cas_ok"))
+
+inv_ap = now_ns()
+ac, ab = http_req("POST", f"http://{node_ips[maj_b]}:8080/append/chaos-set", b"e-maj-1")
+cmp_ap = now_ns()
+assert ac == 200, f"majority append failed: {ac} {ab!r}"
+set_history.append(("chaos-set", inv_ap, cmp_ap, "append", "e-maj-1", "append_ok"))
+
 for nid in survivors:
     c, _ = http_req("POST", f"http://{node_ips[nid]}:8080/checkpoint", b"")
     assert c == 200
 time.sleep(1.0)
-print("    Majority verified all 16 v1 keys intact, overwrote to v2, and checkpointed to S3")
+print("    Majority verified all 16 v1 keys intact, overwrote to v2, updated CAS + Set, and checkpointed to S3")
 
 print(f"==> [Chaos 3/5] Healing L2 partition on node-{victim} -> asserting zero stale reads...")
 h_code, h_body = http_req("POST", f"{ctrl_base}/heal/{victim}", b"")
@@ -744,9 +824,99 @@ for nid in (maj_a, maj_b, 4):
     assert http_req("POST", f"http://{node_ips[nid]}:8080/checkpoint", b"")[0] == 200
 time.sleep(1.0)
 
-# 4b. Inject S3 GET 503 BEFORE SIGKILLing active voter maj_a!
+# 4b. Live Bare-Metal KVM vCPU Freeze (`QMP stop` / `QMP cont` = SIGSTOP/SIGCONT)
+#     on the active Raft leader while surviving majority fails over, runs a live
+#     concurrent CAS race (strictly 1 winner / 1 412 loser) + Set-Append, then thaws!
+freeze_target = st4["raft"]["leader_id"]
+keep_nodes = [n for n in (maj_a, maj_b, 4) if n != freeze_target]
+keep_a, keep_b = keep_nodes[0], keep_nodes[1]
+print(f"==> [Chaos 4b/5] Freezing bare-metal KVM leader node-{freeze_target} via QMP stop (vCPU pause)...")
+assert http_req("POST", f"{ctrl_base}/pause/{freeze_target}", b"")[0] == 200
+
+def check_freeze_failover():
+    for nid in (keep_a, keep_b):
+        s = fetch_node_cluster(nid)
+        if not s:
+            return None
+        lid = s.get("raft", {}).get("leader_id")
+        tabs = s.get("tablets", [])
+        if not (lid in (keep_a, keep_b) and len(tabs) == 16 and all(t["owner_node"] in (keep_a, keep_b) and t["state"] == "Active" for t in tabs)):
+            return None
+    return True
+
+wait_cond(f"majority {keep_nodes} failover while node-{freeze_target} vCPU frozen", 30.0, check_freeze_failover)
+
+# Live concurrent CAS race on cas-01 (`cas-v1-01` -> `race-A` vs `race-B`) across both live VMs!
+def cas_worker(target_nid, new_val):
+    inv = now_ns()
+    code, body = http_req("PUT", f"http://{node_ips[target_nid]}:8080/kv/cas-01?cas=cas-v1-01", new_val.encode())
+    cmp_t = now_ns()
+    return (inv, cmp_t, code, new_val, body)
+
+with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+    fa = pool.submit(cas_worker, keep_a, "race-A")
+    fb = pool.submit(cas_worker, keep_b, "race-B")
+    inv_a, cmp_a, st_a, val_a, body_a = fa.result()
+    inv_b, cmp_b, st_b, val_b, body_b = fb.result()
+
+assert (st_a == 200 and st_b == 412) or (st_a == 412 and st_b == 200), (
+    f"SPLIT-BRAIN CAS VIOLATION: expected strictly one 200 and one 412, got ({st_a}, {st_b}) bodies=({body_a!r}, {body_b!r})"
+)
+cas01_winner = val_a if st_a == 200 else val_b
+history.append(("cas-01", inv_a, cmp_a, "cas", ("cas-v1-01", val_a), "cas_ok" if st_a == 200 else "cas_failed"))
+history.append(("cas-01", inv_b, cmp_b, "cas", ("cas-v1-01", val_b), "cas_ok" if st_b == 200 else "cas_failed"))
+
+inv_fa = now_ns()
+fac, fab = http_req("POST", f"http://{node_ips[keep_a]}:8080/append/chaos-set", b"e-during-freeze")
+cmp_fa = now_ns()
+assert fac == 200, (fac, fab)
+set_history.append(("chaos-set", inv_fa, cmp_fa, "append", "e-during-freeze", "append_ok"))
+
+for nid in (keep_a, keep_b):
+    assert http_req("POST", f"http://{node_ips[nid]}:8080/checkpoint", b"")[0] == 200
+time.sleep(0.8)
+
+# Thaw frozen VM via QMP cont -> immediately probe with stale CAS & GET (MUST NOT accept split-brain!).
+assert http_req("POST", f"{ctrl_base}/resume/{freeze_target}", b"")[0] == 200
+time.sleep(0.6)
+inv_zb = now_ns()
+zb_code, zb_body = http_req("PUT", f"http://{node_ips[freeze_target]}:8080/kv/cas-01?cas=cas-v1-01", b"ZOMBIE_CAS")
+cmp_zb = now_ns()
+assert zb_code != 200, f"QMP-CONT SPLIT-BRAIN: thawed ex-leader node-{freeze_target} accepted stale CAS: {zb_body!r}"
+history.append(("cas-01", inv_zb, cmp_zb, "cas", ("cas-v1-01", "ZOMBIE_CAS"), "cas_failed" if zb_code == 412 else "rejected"))
+inv_zg = now_ns()
+zg_code, zg_body = http_req("GET", f"http://{node_ips[freeze_target]}:8080/kv/cas-01")
+cmp_zg = now_ns()
+if zg_code == 200:
+    assert zg_body.decode() == cas01_winner, f"STALE READ on thawed node-{freeze_target}: {zg_body!r} != {cas01_winner!r}"
+    history.append(("cas-01", inv_zg, cmp_zg, "get", zg_body.decode(), "get_ok"))
+else:
+    assert zg_code == 503, (zg_code, zg_body)
+    history.append(("cas-01", inv_zg, cmp_zg, "get", None, "rejected"))
+print(f"    QMP vCPU freeze/thaw + concurrent CAS race VERIFIED (winner={cas01_winner}, thawed_cas={zb_code}, thawed_get={zg_code})")
+
+# Scale in fresh bare-metal node-5 to restore 3 active voters {keep_a, keep_b, 5} before S3 GET 503 + SIGKILL!
+assert http_req("POST", f"{ctrl_base}/spawn/5", b"")[0] == 200
+def check_node5_ready():
+    for nid in (keep_a, keep_b, 5):
+        s = fetch_node_cluster(nid)
+        if not s:
+            return None
+        tabs = s.get("tablets", [])
+        if not (len(tabs) == 16 and all(t["owner_node"] in (keep_a, keep_b, 5) and t["state"] == "Active" for t in tabs)):
+            return None
+        if nid == 5 and not s.get("raft", {}).get("is_voter"):
+            return None
+    return True
+
+wait_cond("node-5 voter promotion before S3 GET 503 + SIGKILL", 35.0, check_node5_ready)
+for nid in (keep_a, keep_b, 5):
+    assert http_req("POST", f"http://{node_ips[nid]}:8080/checkpoint", b"")[0] == 200
+time.sleep(0.8)
+
+# 4c. Inject S3 GET 503 BEFORE SIGKILLing active voter keep_a!
 assert http_req("POST", f"{ctrl_base}/s3-fault/fail-get", b"")[0] == 200
-assert http_req("POST", f"{ctrl_base}/kill/{maj_a}", b"")[0] == 200
+assert http_req("POST", f"{ctrl_base}/kill/{keep_a}", b"")[0] == 200
 
 get_stats = wait_cond(
     "injected S3 GET 503 during failover hydration",
@@ -759,7 +929,7 @@ print(f"    Empirically hit S3 GET 503 during hydration: stats={get_stats}")
 
 for i, k in enumerate(keys):
     inv = now_ns()
-    code, body = http_req("GET", f"http://{node_ips[4]}:8080/kv/{k}")
+    code, body = http_req("GET", f"http://{node_ips[5]}:8080/kv/{k}")
     cmp_t = now_ns()
     assert code != 404, f"SILENT DATA LOSS: {k} returned 404 while S3 hydration was returning 503!"
     if code == 200:
@@ -768,7 +938,7 @@ for i, k in enumerate(keys):
     else:
         history.append((k, inv, cmp_t, "get", None, "rejected"))
 
-# 4c. Switch to corrupt CRC32C payload on S3 GET!
+# 4d. Switch to corrupt CRC32C payload on S3 GET!
 assert http_req("POST", f"{ctrl_base}/s3-fault/corrupt-get", b"")[0] == 200
 corrupt_stats = wait_cond(
     "injected corrupt CRC32C S3 payload",
@@ -781,7 +951,7 @@ print(f"    Empirically hit corrupt CRC32C S3 payload: stats={corrupt_stats}")
 
 for i, k in enumerate(keys):
     inv = now_ns()
-    code, body = http_req("GET", f"http://{node_ips[4]}:8080/kv/{k}")
+    code, body = http_req("GET", f"http://{node_ips[5]}:8080/kv/{k}")
     cmp_t = now_ns()
     assert code != 404, f"SILENT DATA LOSS: {k} returned 404 after corrupt CRC32C S3 payload!"
     if code == 200:
@@ -790,36 +960,52 @@ for i, k in enumerate(keys):
     else:
         history.append((k, inv, cmp_t, "get", None, "rejected"))
 
-# 4d. Heal S3 -> all 16 tablets must retry hydration and recover 100% of v2 keys!
+# 4e. Heal S3 -> all 16 tablets must retry hydration and recover 100% of v2 + CAS + Set keys!
 assert http_req("POST", f"{ctrl_base}/s3-fault/none", b"")[0] == 200
 
 def check_post_s3_heal():
     last = None
-    for nid in (maj_b, 4):
+    for nid in (keep_b, 5):
         s = fetch_node_cluster(nid)
         if not s:
             return None
         tabs = s.get("tablets", [])
-        if not (len(tabs) == 16 and all(t["owner_node"] in (maj_b, 4) and t["state"] == "Active" for t in tabs)):
+        if not (len(tabs) == 16 and all(t["owner_node"] in (keep_b, 5) and t["state"] == "Active" for t in tabs)):
             return None
         last = s
     return last
 
-wait_cond("S3 hydration retry convergence onto {maj_b, 4}", 30.0, check_post_s3_heal)
+wait_cond("S3 hydration retry convergence onto {keep_b, 5}", 30.0, check_post_s3_heal)
 for i, k in enumerate(keys):
     inv = now_ns()
-    code, body = http_req("GET", f"http://{node_ips[4]}:8080/kv/{k}")
+    code, body = http_req("GET", f"http://{node_ips[5]}:8080/kv/{k}")
     cmp_t = now_ns()
     assert code == 200 and body.decode() == f"v2-{i:02d}", (k, code, body)
     history.append((k, inv, cmp_t, "get", body.decode(), "get_ok"))
-print("    S3 503 + corrupt CRC32C fail-closed retry VERIFIED: 0 bogus 404s, 16/16 v2 keys intact")
 
-print("==> [Chaos 5/5] Verifying Wing-Gong linearizability + fast ACPI S5 shutdown...")
+for ck, exp in (("cas-00", "cas-v2-00"), ("cas-01", cas01_winner)):
+    inv = now_ns()
+    code, body = http_req("GET", f"http://{node_ips[5]}:8080/kv/{ck}")
+    cmp_t = now_ns()
+    assert code == 200 and body.decode() == exp, (ck, code, body, exp)
+    history.append((ck, inv, cmp_t, "get", body.decode(), "get_ok"))
+
+inv_sr = now_ns()
+sr_code, sr_body = http_req("GET", f"http://{node_ips[5]}:8080/kv/chaos-set")
+cmp_sr = now_ns()
+assert sr_code == 200, (sr_code, sr_body)
+elems = [e for e in sr_body.decode().split(",") if e]
+assert set(elems) == {"e-init-0", "e-init-1", "e-maj-1", "e-during-freeze"}, elems
+set_history.append(("chaos-set", inv_sr, cmp_sr, "read", elems, "read_ok"))
+print("    S3 503 + corrupt CRC32C fail-closed retry VERIFIED: 0 bogus 404s, 16/16 KV + 2/2 CAS + 4/4 Set intact")
+
+print("==> [Chaos 5/5] Verifying Wing-Gong CAS/KV linearizability + Set monotonicity + fast ACPI S5 shutdown...")
 checked_ops = check_wing_gong_linearizability(history)
-print(f"    Wing-Gong per-key atomic register linearizability VERIFIED across {checked_ops} live bare-metal HTTP ops!")
+checked_set_ops = check_set_monotonicity(set_history)
+print(f"    Wing-Gong linearizability ({checked_ops} ops) + Set monotonicity ({checked_set_ops} ops) VERIFIED!")
 
-qmp_path = os.path.join(work_dir, "pids", "node-4.qmp")
-pid4 = int(open(os.path.join(work_dir, "pids", "node-4.pid")).read().strip())
+qmp_path = os.path.join(work_dir, "pids", "node-5.qmp")
+pid5 = int(open(os.path.join(work_dir, "pids", "node-5.pid")).read().strip())
 t_pwr = time.time()
 qs = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 qs.settimeout(3.0)
@@ -834,12 +1020,12 @@ qs.close()
 exited_s = None
 while time.time() - t_pwr < 5.0:
     try:
-        os.kill(pid4, 0)
+        os.kill(pid5, 0)
     except ProcessLookupError:
         exited_s = time.time() - t_pwr
         break
     try:
-        if ") Z " in open(f"/proc/{pid4}/stat").read():
+        if ") Z " in open(f"/proc/{pid5}/stat").read():
             exited_s = time.time() - t_pwr
             break
     except FileNotFoundError:
@@ -847,10 +1033,10 @@ while time.time() - t_pwr < 5.0:
         break
     time.sleep(0.05)
 
-log4 = open(os.path.join(work_dir, "logs", "node-4.serial.log"), errors="replace").read()
-assert exited_s is not None, f"node-4 did not power off within 5s after ACPI powerdown:\n{log4[-800:]}"
-assert "clean ACPI/PSCI shutdown complete -> power off" in log4, log4[-800:]
-print(f"    Fast ACPI S5 shutdown VERIFIED: node-4 powered off cleanly in {exited_s*1000:.0f} ms!")
+log5 = open(os.path.join(work_dir, "logs", "node-5.serial.log"), errors="replace").read()
+assert exited_s is not None, f"node-5 did not power off within 5s after ACPI powerdown:\n{log5[-800:]}"
+assert "clean ACPI/PSCI shutdown complete -> power off" in log5, log5[-800:]
+print(f"    Fast ACPI S5 shutdown VERIFIED: node-5 powered off cleanly in {exited_s*1000:.0f} ms!")
 print("==> GLOMMIO_METAL_CLUSTER_QEMU_CHAOS_PASS")
 PY
     exit 0
