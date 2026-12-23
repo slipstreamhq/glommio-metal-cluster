@@ -54,7 +54,8 @@ use cluster_core::{
     AppOutcome, AppRequest, AppResponse, ClusterAction, ClusterBootConfig, ClusterEngine,
     ClusterPolicy, ControlChannel, ControlEnvelope, IpCidr, IpFamilyPolicy,
     MembershipManifestEntry, MetalApp, MuxFrame, MuxFrameDecoder, MuxOutboundQueue,
-    NodeRuntimeInfo, SeedPeer, TransportCapabilities, bootstrap_lock_key, decode_bootstrap_record,
+    NodeRuntimeInfo, PeerCapabilities, SeedPeer, SharedPolicyHook, TransportCapabilities,
+    bootstrap_lock_key, decode_bootstrap_record,
     decode_membership_entry, encode_bootstrap_record, encode_membership_entry, encode_mux_frame,
     filter_live_seed_peers, membership_object_key, membership_prefix, select_bootstrap_voters,
 };
@@ -274,6 +275,9 @@ pub struct GlommioHostConfig {
     /// and transparent cross-node request forwarding (`https://`).
     #[cfg(feature = "tls")]
     pub app_tls: Option<GlommioTlsConfig>,
+    /// Optional custom enterprise [`cluster_core::PolicyHook`] for transport
+    /// validation, dynamic peer admission, and Jepsen fault-injection hooks.
+    pub policy_hook: Option<SharedPolicyHook>,
 }
 
 impl GlommioHostConfig {
@@ -294,6 +298,7 @@ impl GlommioHostConfig {
             discovery_bootstrap_timeout: DEFAULT_DISCOVERY_BOOTSTRAP_TIMEOUT,
             #[cfg(feature = "tls")]
             app_tls: None,
+            policy_hook: None,
         }
     }
 
@@ -338,6 +343,14 @@ impl GlommioHostConfig {
     #[must_use]
     pub const fn with_node_epoch(mut self, epoch: u64) -> Self {
         self.node_epoch = Some(epoch);
+        self
+    }
+
+    /// Attaches a custom [`cluster_core::PolicyHook`] evaluated at startup and on
+    /// every inbound control-plane packet.
+    #[must_use]
+    pub fn with_policy_hook(mut self, hook: SharedPolicyHook) -> Self {
+        self.policy_hook = Some(hook);
         self
     }
 }
@@ -752,7 +765,7 @@ where
     let caps = cfg.transport.capabilities();
     cfg.boot
         .policy
-        .validate_transport(&caps, None)
+        .validate_transport(&caps, cfg.policy_hook.as_deref())
         .map_err(|v| io::Error::new(io::ErrorKind::PermissionDenied, v.to_string()))?;
     cfg.boot
         .policy
@@ -849,7 +862,11 @@ async fn run_glommio_cluster_node_inner<A: MetalApp + 'static>(
     ready_tx: Option<std_mpsc::SyncSender<io::Result<BoundNodeAddrs>>>,
 ) -> io::Result<()> {
     let caps = cfg.transport.capabilities();
-    if let Err(v) = cfg.boot.policy.validate_transport(&caps, None) {
+    if let Err(v) = cfg
+        .boot
+        .policy
+        .validate_transport(&caps, cfg.policy_hook.as_deref())
+    {
         let err = io::Error::new(io::ErrorKind::PermissionDenied, v.to_string());
         if let Some(tx) = ready_tx {
             let _ = tx.send(Err(io::Error::new(err.kind(), err.to_string())));
@@ -1100,10 +1117,12 @@ async fn run_glommio_cluster_node_inner<A: MetalApp + 'static>(
         }
     }
 
-    let engine = ClusterEngine::<A::Partition>::new(
+    let engine = ClusterEngine::<A::Partition>::with_capabilities_and_hook(
         cfg.boot.clone(),
         cfg.bind_ip,
         node_epoch,
+        PeerCapabilities::default(),
+        cfg.policy_hook.clone(),
         recovered_raft.as_deref(),
         0,
     );

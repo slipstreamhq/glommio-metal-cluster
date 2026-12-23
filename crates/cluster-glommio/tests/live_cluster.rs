@@ -371,12 +371,14 @@ fn glommio_three_node_ipv4_kv_failover_join_and_wal_restart() {
 
     assert!(
         wait_until(Duration::from_secs(10), || {
-            let Some(snap) = poll_inspect(admin1) else {
-                return false;
-            };
-            snap.raft.leader_id.is_some()
-                && snap.members.len() == 3
-                && snap.members.iter().all(|m| m.status == "Alive")
+            (1..=3u32).all(|id| {
+                poll_inspect(nodes[&id].admin_addr().unwrap()).is_some_and(|snap| {
+                    snap.raft.leader_id.is_some()
+                        && snap.raft.last_applied >= 1
+                        && snap.members.len() == 3
+                        && snap.members.iter().all(|m| m.status == "Alive")
+                })
+            })
         }),
         "3-node Glommio IPv4 cluster did not converge"
     );
@@ -544,12 +546,14 @@ fn glommio_three_node_ipv6_ticker_app_unchanged() {
     let app1 = nodes[&1].app_addr();
     assert!(
         wait_until(Duration::from_secs(10), || {
-            let Some(snap) = poll_inspect(admin1) else {
-                return false;
-            };
-            snap.raft.leader_id.is_some()
-                && snap.members.len() == 3
-                && snap.members.iter().all(|m| m.status == "Alive")
+            (1..=3u32).all(|id| {
+                poll_inspect(nodes[&id].admin_addr().unwrap()).is_some_and(|snap| {
+                    snap.raft.leader_id.is_some()
+                        && snap.raft.last_applied >= 1
+                        && snap.members.len() == 3
+                        && snap.members.iter().all(|m| m.status == "Alive")
+                })
+            })
         }),
         "3-node IPv6 Glommio TickerApp cluster did not converge"
     );
@@ -693,16 +697,17 @@ fn glommio_fail_closed_policy_and_live_ipv6_1port_tcp_mux_p2p_zero_udp_zero_s3()
         nodes.insert(id, h);
     }
 
-    let admin1 = nodes[&1].admin_addr().expect("admin1");
     let app1 = nodes[&1].app_addr();
     assert!(
         wait_until(Duration::from_secs(10), || {
-            let Some(snap) = poll_inspect(admin1) else {
-                return false;
-            };
-            snap.raft.leader_id.is_some()
-                && snap.members.len() == 3
-                && snap.members.iter().all(|m| m.status == "Alive")
+            (1..=3u32).all(|id| {
+                poll_inspect(nodes[&id].admin_addr().unwrap()).is_some_and(|snap| {
+                    snap.raft.leader_id.is_some()
+                        && snap.raft.last_applied >= 1
+                        && snap.members.len() == 3
+                        && snap.members.iter().all(|m| m.status == "Alive")
+                })
+            })
         }),
         "3-node IPv6 Glommio 1-port TCP Mux cluster did not converge"
     );
@@ -901,16 +906,17 @@ fn live_glommio_3node_ipv6_zero_trust_mtls_and_https_forwarding() {
         nodes.push(handle);
     }
 
-    let admin1 = nodes[0].admin_addr().expect("admin1");
     let app1 = nodes[0].app_addr();
     assert!(
         wait_until(Duration::from_secs(10), || {
-            let Some(snap) = poll_inspect(admin1) else {
-                return false;
-            };
-            snap.raft.leader_id.is_some()
-                && snap.members.len() == 3
-                && snap.members.iter().all(|m| m.status == "Alive")
+            nodes.iter().all(|h| {
+                poll_inspect(h.admin_addr().unwrap()).is_some_and(|snap| {
+                    snap.raft.leader_id.is_some()
+                        && snap.raft.last_applied >= 1
+                        && snap.members.len() == 3
+                        && snap.members.iter().all(|m| m.status == "Alive")
+                })
+            })
         }),
         "3-node IPv6 Glommio ZeroTrustMtls cluster did not converge"
     );
@@ -1059,12 +1065,14 @@ fn live_glommio_3node_ipv6_quic_mesh_with_p2p_scaleout_and_rogue_rejection() {
     let app1 = nodes[0].app_addr();
     assert!(
         wait_until(Duration::from_secs(10), || {
-            let Some(snap) = poll_inspect(admin1) else {
-                return false;
-            };
-            snap.raft.leader_id.is_some()
-                && snap.members.len() == 3
-                && snap.members.iter().all(|m| m.status == "Alive")
+            nodes.iter().all(|h| {
+                poll_inspect(h.admin_addr().unwrap()).is_some_and(|snap| {
+                    snap.raft.leader_id.is_some()
+                        && snap.raft.last_applied >= 1
+                        && snap.members.len() == 3
+                        && snap.members.iter().all(|m| m.status == "Alive")
+                })
+            })
         }),
         "3-node IPv6 Glommio QuicMesh cluster did not converge"
     );
@@ -1210,14 +1218,18 @@ fn live_glommio_ipv6_dynamic_s3_discovery_cold_boot_and_elastic_scale_out_scale_
     );
 
     let admin1 = n1.admin_addr().expect("admin1");
+    let admin2 = n2.admin_addr().expect("admin2");
+    let admin3 = n3.admin_addr().expect("admin3");
     assert!(
         wait_until(Duration::from_secs(12), || {
-            let Some(snap) = poll_inspect(admin1) else {
-                return false;
-            };
-            snap.raft.leader_id.is_some()
-                && snap.members.iter().filter(|m| m.status == "Alive").count() == 3
-                && snap.tablets.len() == 12
+            [admin1, admin2, admin3].iter().all(|&adm| {
+                poll_inspect(adm).is_some_and(|snap| {
+                    snap.raft.leader_id.is_some()
+                        && snap.raft.last_applied >= 1
+                        && snap.members.iter().filter(|m| m.status == "Alive").count() == 3
+                        && snap.tablets.len() == 12
+                })
+            })
         }),
         "3-node Glommio IPv6 elastic cluster did not elect leader"
     );

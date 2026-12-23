@@ -10,8 +10,9 @@ same bare-metal UEFI binary boots identically in QEMU/KVM and on AWS EC2 Nitro:
      and `/latest/meta-data/iam/security-credentials/metal-cluster-role`
   3. S3-compatible HTTP object store (`10.0.42.1:9000`): PUT, GET, HEAD, DELETE,
      and `ListObjectsV2` XML (`encoding-type=url`)
-  4. Optional chaos/lifecycle control server (`127.0.0.1:19090`): `POST /kill/<id>`
-     and `POST /spawn/<id>` so the Flink-style observer UI can kill/restart/add VMs
+  4. Optional chaos/lifecycle control server (`127.0.0.1:19090`): `POST /kill/<id>`,
+     `POST /spawn/<id>`, `POST /partition/<id>`, `POST /heal/<id>`, `POST /s3-fault/<mode>`,
+     and `GET /s3-fault/stats` for the observer UI and bare-metal Jepsen chaos tests
 """
 
 import argparse
@@ -237,7 +238,7 @@ def make_imds_handler(cfg: argparse.Namespace):
     return ImdsHandler
 
 
-def make_s3_handler(data_dir: str):
+def make_s3_handler(data_dir: str, fault_state: dict, fault_lock: threading.Lock):
     lock = threading.Lock()
     os.makedirs(data_dir, exist_ok=True)
 
@@ -280,6 +281,17 @@ def make_s3_handler(data_dir: str):
             bucket, key, _ = self._split_bucket_key()
             length = int(self.headers.get("Content-Length", "0"))
             body = self.rfile.read(length) if length > 0 else b""
+            with fault_lock:
+                fmode = fault_state["mode"]
+                if fmode in ("fail-put", "fail-all") and key:
+                    fault_state["injected_put_503s"] += 1
+                    print(f"[s3-fault] injected 503 on PUT {bucket}/{key}", flush=True)
+                    self._send(
+                        503,
+                        b"<Error><Code>SlowDown</Code><Message>injected put 503</Message></Error>",
+                        "application/xml",
+                    )
+                    return
             if not bucket:
                 self._send(400, b"<Error><Code>InvalidBucketName</Code></Error>", "application/xml")
                 return
@@ -335,6 +347,17 @@ def make_s3_handler(data_dir: str):
             if not bucket:
                 self._send(404, b"<Error><Code>NoSuchBucket</Code></Error>", "application/xml")
                 return
+            with fault_lock:
+                fmode = fault_state["mode"]
+                if fmode in ("fail-get", "fail-all"):
+                    fault_state["injected_get_503s"] += 1
+                    print(f"[s3-fault] injected 503 on GET {bucket}/{key}", flush=True)
+                    self._send(
+                        503,
+                        b"<Error><Code>SlowDown</Code><Message>injected get 503</Message></Error>",
+                        "application/xml",
+                    )
+                    return
             if not key or "list-type" in qs:
                 prefix = qs.get("prefix", [""])[0]
                 enc_url = qs.get("encoding-type", [""])[0] == "url"
@@ -386,6 +409,13 @@ def make_s3_handler(data_dir: str):
                     return
                 with open(fpath, "rb") as f:
                     data = f.read()
+            with fault_lock:
+                if fault_state["mode"] == "corrupt-get" and len(data) > 0:
+                    fault_state["injected_corrupts"] += 1
+                    mut = bytearray(data)
+                    mut[len(mut) // 2] ^= 0xFF
+                    data = bytes(mut)
+                    print(f"[s3-fault] injected corrupt payload on GET {bucket}/{key}", flush=True)
             etag = hashlib.md5(data).hexdigest()
             print(f"[s3] GET {bucket}/{key} ({len(data)} B)", flush=True)
             self._send(200, data, etag=etag)
@@ -421,8 +451,43 @@ def make_s3_handler(data_dir: str):
     return S3Handler
 
 
-def make_control_handler(work_dir: str, spawn_helper: str):
+def make_control_handler(work_dir: str, spawn_helper: str, fault_state: dict, fault_lock: threading.Lock):
     pid_dir = os.path.join(work_dir, "pids")
+    net_lock = threading.Lock()
+    partitioned_nodes: set[int] = set()
+
+    def apply_bridge_partitions() -> tuple[bool, str]:
+        """Enforce L2 bridge isolation for partitioned VMs while keeping br0 (host client) reachable."""
+        cmds = [
+            ["nft", "add", "table", "bridge", "jepsen"],
+            [
+                "nft",
+                "add",
+                "chain",
+                "bridge",
+                "jepsen",
+                "forward",
+                "{",
+                "type",
+                "filter",
+                "hook",
+                "forward",
+                "priority",
+                "0;",
+                "policy",
+                "accept;",
+                "}",
+            ],
+            ["nft", "flush", "chain", "bridge", "jepsen", "forward"],
+        ]
+        for nid in sorted(partitioned_nodes):
+            cmds.append(["nft", "add", "rule", "bridge", "jepsen", "forward", "iifname", f"tap{nid}", "drop"])
+            cmds.append(["nft", "add", "rule", "bridge", "jepsen", "forward", "oifname", f"tap{nid}", "drop"])
+        for cmd in cmds:
+            res = subprocess.run(cmd, capture_output=True, text=True)
+            if res.returncode != 0:
+                return False, (res.stderr or res.stdout).strip()
+        return True, ""
 
     class ControlHandler(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -439,10 +504,45 @@ def make_control_handler(work_dir: str, spawn_helper: str):
             self.end_headers()
             self.wfile.write(body)
 
+        def do_GET(self):
+            path = self.path.rstrip("/")
+            if path == "/s3-fault/stats":
+                with fault_lock:
+                    snap = dict(fault_state)
+                self._send(200, snap)
+            elif path == "/partition/status":
+                with net_lock:
+                    self._send(200, {"partitioned": sorted(partitioned_nodes)})
+            else:
+                self._send(404, {"error": "unknown control GET route"})
+
         def do_POST(self):
             parts = self.path.strip("/").split("/")
+            if len(parts) == 2 and parts[0] == "s3-fault":
+                mode = parts[1]
+                if mode not in ("none", "fail-get", "fail-put", "corrupt-get", "fail-all"):
+                    self._send(400, {"error": f"invalid s3-fault mode: {mode}"})
+                    return
+                with fault_lock:
+                    fault_state["mode"] = mode
+                    snap = dict(fault_state)
+                print(f"[control] s3-fault mode -> {mode}", flush=True)
+                self._send(200, {"ok": True, **snap})
+                return
+
+            if len(parts) == 2 and parts[0] == "heal" and parts[1] == "all":
+                with net_lock:
+                    partitioned_nodes.clear()
+                    ok, err = apply_bridge_partitions()
+                if ok:
+                    print("[control] healed ALL L2 bridge partitions", flush=True)
+                    self._send(200, {"ok": True, "action": "heal", "partitioned": []})
+                else:
+                    self._send(500, {"error": err})
+                return
+
             if len(parts) != 2 or not parts[1].isdigit():
-                self._send(400, {"error": "expected /kill/<id> or /spawn/<id>"})
+                self._send(400, {"error": "expected /kill/<id>, /spawn/<id>, /partition/<id>, /heal/<id>, or /s3-fault/<mode>"})
                 return
             action, nid = parts[0], int(parts[1])
             if not (1 <= nid <= 16):
@@ -450,7 +550,27 @@ def make_control_handler(work_dir: str, spawn_helper: str):
                 return
             pid_file = os.path.join(pid_dir, f"node-{nid}.pid")
 
-            if action == "kill":
+            if action == "partition":
+                with net_lock:
+                    partitioned_nodes.add(nid)
+                    ok, err = apply_bridge_partitions()
+                    cur = sorted(partitioned_nodes)
+                if ok:
+                    print(f"[control] L2 bridge PARTITIONED node-{nid} (tap{nid} isolated from peers)", flush=True)
+                    self._send(200, {"ok": True, "action": "partition", "node_id": nid, "partitioned": cur})
+                else:
+                    self._send(500, {"error": err})
+            elif action == "heal":
+                with net_lock:
+                    partitioned_nodes.discard(nid)
+                    ok, err = apply_bridge_partitions()
+                    cur = sorted(partitioned_nodes)
+                if ok:
+                    print(f"[control] L2 bridge HEALED node-{nid}", flush=True)
+                    self._send(200, {"ok": True, "action": "heal", "node_id": nid, "partitioned": cur})
+                else:
+                    self._send(500, {"error": err})
+            elif action == "kill":
                 if os.path.isfile(pid_file):
                     try:
                         pid = int(open(pid_file).read().strip())
@@ -512,16 +632,24 @@ def main():
     threads.append(threading.Thread(target=imds_srv.serve_forever, daemon=True))
     print(f"[imds] listening on http://{IMDS_IP}:80", flush=True)
 
+    fault_lock = threading.Lock()
+    fault_state = {
+        "mode": "none",
+        "injected_get_503s": 0,
+        "injected_put_503s": 0,
+        "injected_corrupts": 0,
+    }
+
     s3_dir = args.s3_dir if args.s3_dir else os.path.join(args.work_dir, "s3-data")
     os.makedirs(os.path.join(s3_dir, args.s3_bucket), exist_ok=True)
-    s3_srv = ThreadingHTTPServer((BRIDGE_IP, args.s3_port), make_s3_handler(s3_dir))
+    s3_srv = ThreadingHTTPServer((BRIDGE_IP, args.s3_port), make_s3_handler(s3_dir, fault_state, fault_lock))
     threads.append(threading.Thread(target=s3_srv.serve_forever, daemon=True))
     print(f"[s3] listening on http://{BRIDGE_IP}:{args.s3_port} (bucket={args.s3_bucket})", flush=True)
 
     if args.control_port > 0 and args.spawn_helper:
         ctrl_srv = ThreadingHTTPServer(
             ("127.0.0.1", args.control_port),
-            make_control_handler(args.work_dir, args.spawn_helper),
+            make_control_handler(args.work_dir, args.spawn_helper, fault_state, fault_lock),
         )
         threads.append(threading.Thread(target=ctrl_srv.serve_forever, daemon=True))
         print(f"[control] listening on http://127.0.0.1:{args.control_port}", flush=True)

@@ -17,7 +17,7 @@ quic    = ["tls", "dep:bytes", "dep:quinn-proto"]
 
 [dependencies]
 bytes                   = { version = "1", optional = true }
-cluster-core            = { git = "https://github.com/slipstreamhq/cluster-core.git", rev = "b372103", features = ["std", "partitioned"] }
+cluster-core            = { git = "https://github.com/slipstreamhq/cluster-core.git", rev = "96e7a8e", features = ["std", "partitioned"] }
 futures-lite            = "2"
 glommio                 = { git = "https://github.com/glommio/glommio.git", rev = "689063b8" }
 glommio-cluster-inspect = { git = "https://github.com/slipstreamhq/cluster-inspect.git", rev = "57ba523" }
@@ -26,7 +26,7 @@ journal-core            = { git = "https://github.com/slipstreamhq/journal-core.
 quinn-proto             = { version = "0.11", default-features = false, features = ["rustls-ring"], optional = true }
 rustls                  = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
 rustls-pki-types        = { version = "1.13", optional = true }
-s3-core                 = { git = "https://github.com/slipstreamhq/s3-core.git", rev = "9a34a7b" }
+s3-core                 = { git = "https://github.com/slipstreamhq/s3-core.git", rev = "93bcf10" }
 
 [dev-dependencies]
 glommio-metal-ticker-app = { path = "../ticker-app" }

@@ -1679,6 +1679,15 @@ pub unsafe fn run_uefi_app<A: MetalApp>(
 
             let initial_topo = Arc::new(engine.export_shard_topology());
             let mut last_broadcast_topo_gen = engine.control().topology_gen();
+            let mut last_broadcast_quorum_lost = initial_topo.quorum_lost;
+            let mut last_broadcast_hydrating_fp = {
+                let mut h = 0xcbf2_9ce4_8422_2325u64;
+                for &tid in &initial_topo.hydrating_tablets {
+                    h ^= u64::from(tid) + 1;
+                    h = h.wrapping_mul(0x0100_0000_01b3);
+                }
+                h
+            };
             let init_rt = build_node_runtime_info(
                 app.service_name(),
                 arch_label,
@@ -2111,14 +2120,43 @@ pub unsafe fn run_uefi_app<A: MetalApp>(
                     now().as_nanos() / 1_000,
                 );
 
-                // Broadcast updated topology snapshot to AP RSS shards whenever topology_gen advances.
-                if local_shards > 1 && engine.control().topology_gen() != last_broadcast_topo_gen {
-                    last_broadcast_topo_gen = engine.control().topology_gen();
-                    let snap = Arc::new(engine.export_shard_topology());
-                    for q in 1..local_shards {
-                        if let Some(tx) = bsp_shared.shard_txs.get(q) {
-                            let _ = tx.try_send(ShardMsg::UpdateTopology(Arc::clone(&snap)));
+                // Broadcast updated topology snapshot to AP RSS shards whenever topology_gen
+                // advances, quorum_lost transitions (fail-closed partition fencing), OR
+                // the hydrating tablet set changes (so AP cores never stay stuck returning
+                // 503 hydrating for Core-0-hydrated tablets).
+                let cur_quorum_lost = !engine.control().last_quorum_lease_valid()
+                    || engine.control().is_self_quarantined();
+                let cur_hydrating_fp = if local_shards > 1 {
+                    let mut h = 0xcbf2_9ce4_8422_2325u64;
+                    let total_tablets = engine.control().tablet_table().num_tablets() as u32;
+                    for tid in 0..total_tablets {
+                        if engine.is_tablet_hydrating(tid) {
+                            h ^= u64::from(tid) + 1;
+                            h = h.wrapping_mul(0x0100_0000_01b3);
                         }
+                    }
+                    h
+                } else {
+                    last_broadcast_hydrating_fp
+                };
+                if local_shards > 1
+                    && (engine.control().topology_gen() != last_broadcast_topo_gen
+                        || cur_quorum_lost != last_broadcast_quorum_lost
+                        || cur_hydrating_fp != last_broadcast_hydrating_fp)
+                {
+                    let snap = Arc::new(engine.export_shard_topology());
+                    let mut all_sent = true;
+                    for q in 1..local_shards {
+                        if let Some(tx) = bsp_shared.shard_txs.get(q)
+                            && tx.try_send(ShardMsg::UpdateTopology(Arc::clone(&snap))).is_err()
+                        {
+                            all_sent = false;
+                        }
+                    }
+                    if all_sent {
+                        last_broadcast_topo_gen = engine.control().topology_gen();
+                        last_broadcast_quorum_lost = cur_quorum_lost;
+                        last_broadcast_hydrating_fp = cur_hydrating_fp;
                     }
                 }
 
