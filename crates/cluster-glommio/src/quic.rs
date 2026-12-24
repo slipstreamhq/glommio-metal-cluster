@@ -20,7 +20,8 @@ use std::{
 
 use bytes::{Bytes, BytesMut};
 use cluster_core::{
-    ControlEnvelope, InboundControl, MuxFrame, MuxFrameDecoder, MuxOutboundQueue, encode_mux_frame,
+    ControlEnvelope, InboundControl, MuxFrame, MuxFrameDecoder, MuxOutboundQueue, PeerAddrFilter,
+    encode_mux_frame,
 };
 use futures_lite::future;
 use glommio::{
@@ -36,7 +37,7 @@ use quinn_proto::{
 };
 use rustls_pki_types::ServerName;
 
-use crate::{PeerAddrFilter, tls::GlommioTlsConfig};
+use crate::tls::GlommioTlsConfig;
 
 const MAX_UDP_PACKET_BYTES: usize = 65_535;
 const MAX_QUIC_STREAM_BUF_BYTES: usize = 4 * 1024 * 1024;

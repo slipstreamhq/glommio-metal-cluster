@@ -14,8 +14,90 @@ use core::{
 };
 
 use cluster_core::{ClusterBootConfig, ShardTopologySnapshot};
-use glommio_metal_net::{HttpDeferredToken, MetalNetStack};
+use glommio_cluster_inspect::{AdminConfig, AdminMode, AdminRoute, PROMETHEUS_CONTENT_TYPE};
+use glommio_metal_net::{
+    ConnTimeoutConfig, HttpDeferredToken, HttpResponder, HttpServerConfig, MetalHttpWsServer,
+    MetalNetStack, smoltcp::iface::SocketSet,
+};
 use glommio_metal_runtime::MetalReceiver;
+
+/// Default connection timeout profile shared across Core 0 and AP HTTP/admin servers.
+pub(crate) const DEFAULT_HTTP_TIMEOUTS: ConnTimeoutConfig = ConnTimeoutConfig {
+    tls_handshake_ms: 3_000,
+    http_header_ms: 2_500,
+    write_stall_ms: 5_000,
+    ws_idle_ms: 30_000,
+};
+
+/// Constructs the paired application HTTP(/TLS) server and optional dedicated-port
+/// Admin server on `sockets`, unifying Core 0 and AP shard server setup across
+/// clustered `MetalApp` and standalone `MetalAsyncService` runners.
+pub(crate) fn build_http_and_admin_servers(
+    sockets: &mut SocketSet<'static>,
+    app_port: u16,
+    max_req_bytes: usize,
+    app_tls: AppTlsServerCfg,
+    admin: &AdminConfig,
+) -> (MetalHttpWsServer, Option<MetalHttpWsServer>) {
+    let (tls_server_cfg, tls_port, tls_slots) = match app_tls {
+        Some((sc, port)) => (Some(sc), port, 8usize),
+        None => (None, 0u16, 0usize),
+    };
+    let app_server = MetalHttpWsServer::new(
+        sockets,
+        tls_server_cfg,
+        HttpServerConfig {
+            http_port: app_port,
+            tls_port,
+            http_slots: 16,
+            tls_slots,
+            tcp_rx_buf_bytes: 32_768,
+            tcp_tx_buf_bytes: 65_536,
+            max_req_bytes,
+            timeouts: DEFAULT_HTTP_TIMEOUTS,
+            ..HttpServerConfig::default()
+        },
+    );
+    let admin_server = match admin.mode {
+        AdminMode::DedicatedPort { port } => Some(MetalHttpWsServer::new(
+            sockets,
+            None,
+            HttpServerConfig {
+                http_port: port,
+                tls_port: 0,
+                http_slots: 8,
+                tls_slots: 0,
+                tcp_rx_buf_bytes: 16_384,
+                tcp_tx_buf_bytes: 65_536,
+                max_req_bytes: 8_192,
+                timeouts: DEFAULT_HTTP_TIMEOUTS,
+                ..HttpServerConfig::default()
+            },
+        )),
+        AdminMode::SharedPort | AdminMode::Disabled => None,
+    };
+    (app_server, admin_server)
+}
+
+/// Serves a cached `/_glommio/{cluster,metrics,health}` response directly from `cached`.
+pub(crate) fn respond_cached_admin(
+    route: AdminRoute,
+    cached: &AdminResponses,
+    responder: &mut HttpResponder<'_>,
+    keep_alive: bool,
+) {
+    match route {
+        AdminRoute::Cluster => {
+            responder.respond("200 OK", "application/json", &cached.cluster_json, keep_alive);
+        }
+        AdminRoute::Metrics => {
+            responder.respond("200 OK", PROMETHEUS_CONTENT_TYPE, &cached.metrics_text, keep_alive);
+        }
+        AdminRoute::Health => {
+            responder.respond("200 OK", "application/json", &cached.health_json, keep_alive);
+        }
+    }
+}
 
 /// Pre-rendered read-only Admin HTTP responses published by Core 0 so every
 /// RSS AP core (`1..Q-1`) can serve `:9644/_glommio/*` locally with zero

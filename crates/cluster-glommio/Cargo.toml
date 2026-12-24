@@ -17,19 +17,19 @@ quic    = ["tls", "dep:bytes", "dep:quinn-proto"]
 
 [dependencies]
 bytes                   = { version = "1", optional = true }
-cluster-core            = { git = "https://github.com/slipstreamhq/cluster-core.git", rev = "bf767d8", features = ["std", "partitioned"] }
+cluster-core            = { git = "https://github.com/slipstreamhq/cluster-core.git", rev = "86747c2", features = ["std", "partitioned"] }
 futures-lite            = "2"
 glommio                 = { git = "https://github.com/glommio/glommio.git", rev = "689063b8" }
 glommio-cluster-inspect = { git = "https://github.com/slipstreamhq/cluster-inspect.git", rev = "57ba523" }
 http1-core              = { git = "https://github.com/slipstreamhq/http1-core.git", rev = "1a699c6" }
-journal-core            = { git = "https://github.com/slipstreamhq/journal-core.git", rev = "1a9ab33" }
 quinn-proto             = { version = "0.11", default-features = false, features = ["rustls-ring"], optional = true }
 rustls                  = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
 rustls-pki-types        = { version = "1.13", optional = true }
-s3-core                 = { git = "https://github.com/slipstreamhq/s3-core.git", rev = "c0fa9b0" }
+s3-core                 = { git = "https://github.com/slipstreamhq/s3-core.git", rev = "10031c8" }
 
 [dev-dependencies]
 glommio-metal-ticker-app = { path = "../ticker-app" }
+journal-core             = { git = "https://github.com/slipstreamhq/journal-core.git", rev = "1a9ab33" }
 rcgen                    = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
 rustls                   = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pki-types         = "1.13"
