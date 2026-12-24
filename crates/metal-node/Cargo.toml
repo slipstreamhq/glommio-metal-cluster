@@ -28,14 +28,14 @@ h3        = ["glommio-metal-net/h3"]
 qemu-exit = []
 
 [dependencies]
-actor-core                 = { git = "https://github.com/slipstreamhq/actor-core.git", rev = "70e7a9f", default-features = false, optional = true }
-actor-store-s3             = { git = "https://github.com/slipstreamhq/s3-core.git", rev = "10031c8", default-features = false, optional = true }
+actor-core                 = { git = "https://github.com/slipstreamhq/actor-core.git", rev = "42fafe0", default-features = false, optional = true }
+actor-store-s3             = { git = "https://github.com/slipstreamhq/s3-core.git", rev = "575f11d", default-features = false, optional = true }
 glommio-cluster-inspect    = { git = "https://github.com/slipstreamhq/cluster-inspect.git", rev = "57ba523", default-features = false }
-cluster-core               = { git = "https://github.com/slipstreamhq/cluster-core.git", rev = "86747c2", default-features = false, features = ["partitioned"] }
-glommio-metal-drivers      = { git = "https://github.com/slipstreamhq/glommio-metal-drivers.git", rev = "0d39871", features = ["runtime"] }
+cluster-core               = { git = "https://github.com/slipstreamhq/cluster-core.git", rev = "f7289c1", default-features = false, features = ["partitioned"] }
+glommio-metal-drivers      = { git = "https://github.com/slipstreamhq/glommio-metal-drivers.git", rev = "a9642a0", features = ["runtime"] }
 glommio-metal-hal          = { git = "https://github.com/slipstreamhq/glommio-metal-hal.git", rev = "bc61b63", default-features = false, features = ["alloc"] }
-glommio-metal-net          = { git = "https://github.com/slipstreamhq/glommio-metal-net.git", rev = "3f50645", features = ["metal-net", "tls", "quic", "http", "tcp-client", "http-client", "aws-s3"] }
-glommio-metal-runtime      = { git = "https://github.com/slipstreamhq/glommio-metal-runtime.git", rev = "304b168", default-features = false, features = ["shardheap"] }
+glommio-metal-net          = { git = "https://github.com/slipstreamhq/glommio-metal-net.git", rev = "8068b0a", features = ["metal-net", "tls", "quic", "http", "tcp-client", "http-client", "aws-s3"] }
+glommio-metal-runtime      = { git = "https://github.com/slipstreamhq/glommio-metal-runtime.git", rev = "9a01192", default-features = false, features = ["shardheap"] }
 http1-core                 = { git = "https://github.com/slipstreamhq/http1-core.git", rev = "1a699c6", default-features = false }
 journal-core               = { git = "https://github.com/slipstreamhq/journal-core.git", rev = "1a9ab33", default-features = false }
 pg-client-core             = { git = "https://github.com/slipstreamhq/pg-client-core.git", rev = "69ec753", default-features = false }

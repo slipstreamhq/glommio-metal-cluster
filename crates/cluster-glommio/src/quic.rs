@@ -1,14 +1,12 @@
 //! Zero-Tokio, `#![forbid(unsafe_code)]` single-port QUIC v1 encrypted priority
-//! mux (`GlommioTransportKind::QuicMux`) built directly on sans-IO
-//! [`quinn_proto`] and [`glommio::net::UdpSocket`].
+//! mux (`GlommioTransportKind::QuicMux`) built directly on
+//! [`cluster_core::QuicMuxEngine`] and [`glommio::net::UdpSocket`].
 //!
 //! Uses **two independent unidirectional QUIC streams per peer** (priority
 //! control stream for `SWIM`/`Raft` vs bulk stream for `Handoff`/`AppData`)
 //! with pre-handshake CIDR/IP-family filtering and bounded connection limits.
 
 use std::{
-    collections::{HashMap, VecDeque},
-    fmt, io,
     net::SocketAddr,
     rc::Rc,
     sync::{
@@ -18,188 +16,16 @@ use std::{
     time::{Duration, Instant},
 };
 
-use bytes::{Bytes, BytesMut};
-use cluster_core::{
-    ControlEnvelope, InboundControl, MuxFrame, MuxFrameDecoder, MuxOutboundQueue, PeerAddrFilter,
-    encode_mux_frame,
-};
+pub use cluster_core::ClusterQuicConfig as GlommioQuicConfig;
+use cluster_core::{ControlEnvelope, InboundControl, PeerAddrFilter, QuicMuxEngine};
 use futures_lite::future;
 use glommio::{
     channels::local_channel::{LocalReceiver, LocalSender},
     net::UdpSocket,
     timer::sleep,
 };
-use quinn_proto::{
-    ClientConfig as QuinnClientConfig, Connection, ConnectionHandle, DatagramEvent, Dir, Endpoint,
-    EndpointConfig, Event, ServerConfig as QuinnServerConfig, StreamEvent, StreamId,
-    TransportConfig, VarInt,
-    crypto::rustls::{QuicClientConfig, QuicServerConfig},
-};
-use rustls_pki_types::ServerName;
-
-use crate::tls::GlommioTlsConfig;
 
 const MAX_UDP_PACKET_BYTES: usize = 65_535;
-const MAX_QUIC_STREAM_BUF_BYTES: usize = 4 * 1024 * 1024;
-const DEFAULT_MAX_INBOUND_CONNS: usize = 256;
-const MUX_OUTBOUND_QUEUE_CAP: usize = 256;
-
-/// TLS 1.3 / mTLS QUIC v1 configuration for [`crate::GlommioTransportKind::QuicMux`].
-#[derive(Clone)]
-pub struct GlommioQuicConfig {
-    /// Server-side [`quinn_proto::ServerConfig`] accepting inbound QUIC peers.
-    pub server_config: Arc<QuinnServerConfig>,
-    /// Client-side [`quinn_proto::ClientConfig`] dialing outbound QUIC peers.
-    pub client_config: QuinnClientConfig,
-    /// Verified server DNS or IP SNI string for outbound dials.
-    pub server_name: String,
-    /// `true` when `server_config` enforces mutual TLS client certificate verification.
-    pub mutual_tls: bool,
-    /// Hard cap on simultaneous active QUIC connections on this endpoint.
-    pub max_inbound_connections: usize,
-}
-
-impl fmt::Debug for GlommioQuicConfig {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("GlommioQuicConfig")
-            .field("server_name", &self.server_name)
-            .field("mutual_tls", &self.mutual_tls)
-            .field("max_inbound_connections", &self.max_inbound_connections)
-            .finish()
-    }
-}
-
-impl GlommioQuicConfig {
-    /// Builds a strict TLS 1.3 mutual-TLS QUIC v1 configuration from [`GlommioTlsConfig`].
-    pub fn from_tls_config(tls: &GlommioTlsConfig) -> io::Result<Self> {
-        let server_crypto = QuicServerConfig::try_from(Arc::clone(&tls.server_config))
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("quic server: {e}")))?;
-        let client_crypto = QuicClientConfig::try_from(Arc::clone(&tls.client_config))
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("quic client: {e}")))?;
-
-        let transport = default_quic_transport_config();
-        let mut server_cfg = QuinnServerConfig::with_crypto(Arc::new(server_crypto));
-        server_cfg.transport_config(Arc::clone(&transport));
-
-        let mut client_cfg = QuinnClientConfig::new(Arc::new(client_crypto));
-        client_cfg.transport_config(transport);
-
-        let server_name = match &tls.server_name {
-            ServerName::DnsName(d) => d.as_ref().to_owned(),
-            ServerName::IpAddress(ip) => std::net::IpAddr::from(*ip).to_string(),
-            _ => String::from("localhost"),
-        };
-
-        Ok(Self {
-            server_config: Arc::new(server_cfg),
-            client_config: client_cfg,
-            server_name,
-            mutual_tls: true,
-            max_inbound_connections: DEFAULT_MAX_INBOUND_CONNS,
-        })
-    }
-
-    /// Builds a strict TLS 1.3 mutual-TLS QUIC v1 configuration directly from PEM material.
-    pub fn from_pem_mtls(
-        ca_pem: &[u8],
-        cert_pem: &[u8],
-        key_pem: &[u8],
-        server_name: impl AsRef<str>,
-    ) -> io::Result<Self> {
-        let tls = GlommioTlsConfig::from_pem_mtls(ca_pem, cert_pem, key_pem, server_name)?;
-        Self::from_tls_config(&tls)
-    }
-
-    /// Overrides the maximum simultaneous active QUIC connections allowed on this endpoint.
-    #[must_use]
-    pub const fn with_max_inbound_connections(mut self, max: usize) -> Self {
-        self.max_inbound_connections = if max == 0 { 1 } else { max };
-        self
-    }
-}
-
-fn default_quic_transport_config() -> Arc<TransportConfig> {
-    let mut cfg = TransportConfig::default();
-    cfg.max_concurrent_bidi_streams(VarInt::from_u32(64));
-    cfg.max_concurrent_uni_streams(VarInt::from_u32(64));
-    cfg.stream_receive_window(VarInt::from_u32(4 * 1024 * 1024));
-    cfg.receive_window(VarInt::from_u32(16 * 1024 * 1024));
-    cfg.keep_alive_interval(Some(Duration::from_secs(3)));
-    if let Ok(idle) = Duration::from_secs(15).try_into() {
-        cfg.max_idle_timeout(Some(idle));
-    }
-    cfg.initial_mtu(1232);
-    cfg.enable_segmentation_offload(false);
-    Arc::new(cfg)
-}
-
-struct TxStreamState {
-    id: Option<StreamId>,
-    pending: Vec<u8>,
-    off: usize,
-}
-
-impl TxStreamState {
-    fn new() -> Self {
-        Self {
-            id: None,
-            pending: Vec::new(),
-            off: 0,
-        }
-    }
-
-    fn flush_into(&mut self, conn: &mut Connection) -> bool {
-        let Some(sid) = self.id else {
-            return false;
-        };
-        let mut progressed = false;
-        while self.off < self.pending.len() {
-            match conn.send_stream(sid).write(&self.pending[self.off..]) {
-                Ok(0) => break,
-                Ok(n) => {
-                    self.off += n;
-                    progressed = true;
-                }
-                Err(quinn_proto::WriteError::Blocked) => break,
-                Err(_) => {
-                    self.id = None;
-                    self.pending.clear();
-                    self.off = 0;
-                    break;
-                }
-            }
-        }
-        if self.off >= self.pending.len() && !self.pending.is_empty() {
-            self.pending.clear();
-            self.off = 0;
-        }
-        progressed
-    }
-}
-
-struct QuicConnSlot {
-    conn: Connection,
-    remote: SocketAddr,
-    connected: bool,
-    outbound: MuxOutboundQueue,
-    prio_tx: TxStreamState,
-    bulk_tx: TxStreamState,
-    rx_streams: HashMap<StreamId, MuxFrameDecoder>,
-}
-
-impl QuicConnSlot {
-    fn new(conn: Connection, remote: SocketAddr, priority_reserved_pct: u8) -> Self {
-        Self {
-            conn,
-            remote,
-            connected: false,
-            outbound: MuxOutboundQueue::new(MUX_OUTBOUND_QUEUE_CAP, priority_reserved_pct),
-            prio_tx: TxStreamState::new(),
-            bulk_tx: TxStreamState::new(),
-            rx_streams: HashMap::new(),
-        }
-    }
-}
 
 enum QuicWakeEvent {
     Udp(Option<(usize, SocketAddr)>),
@@ -221,41 +47,25 @@ pub(crate) async fn run_glommio_quic_mux_driver(
     priority_reserved_pct: u8,
     with_crc: bool,
 ) {
-    let mut endpoint = Box::new(Endpoint::new(
-        Arc::new(EndpointConfig::default()),
-        Some(Arc::clone(&quic_cfg.server_config)),
-        false,
-        None,
-    ));
-    let mut conns: HashMap<ConnectionHandle, QuicConnSlot> = HashMap::new();
-    let mut peer_handles: HashMap<SocketAddr, ConnectionHandle> = HashMap::new();
-    let mut tx_datagrams: VecDeque<(SocketAddr, Vec<u8>)> = VecDeque::new();
+    let mut engine = QuicMuxEngine::new(
+        quic_cfg,
+        filter,
+        max_frame_bytes,
+        priority_reserved_pct,
+        with_crc,
+    );
     let mut rx_buf = vec![0u8; MAX_UDP_PACKET_BYTES];
-    let mut resp_buf = Vec::with_capacity(2048);
-    let mut tx_scratch = Vec::with_capacity(2048);
 
     while !shutdown.load(Ordering::Acquire) {
-        let now = Instant::now();
-        drive_all_connections(
-            now,
-            &mut endpoint,
-            &mut conns,
-            &mut peer_handles,
-            &inbound_tx,
-            &mut tx_datagrams,
-            &mut tx_scratch,
-            max_frame_bytes,
-            with_crc,
-        );
-
-        while let Some((dest, bytes)) = tx_datagrams.pop_front() {
+        engine.drive(Instant::now(), |msg| {
+            let _ = inbound_tx.try_send(msg);
+        });
+        while let Some((dest, bytes)) = engine.pop_tx_datagram() {
             let _ = socket.send_to(&bytes, dest).await;
         }
 
-        let wait_dur = conns
-            .values_mut()
-            .filter_map(|s| s.conn.poll_timeout())
-            .min()
+        let wait_dur = engine
+            .next_timeout()
             .map_or(Duration::from_millis(25), |dl| {
                 dl.saturating_duration_since(Instant::now())
                     .clamp(Duration::from_millis(1), Duration::from_millis(25))
@@ -280,323 +90,26 @@ pub(crate) async fn run_glommio_quic_mux_driver(
         .await;
 
         match ev {
-            QuicWakeEvent::Stop => break,
+            QuicWakeEvent::Stop | QuicWakeEvent::Outbound(None) => break,
             QuicWakeEvent::Udp(Some((n, from))) => {
-                if n == 0 || !filter.allows(from) {
-                    continue;
-                }
-                let rx_now = Instant::now();
-                let data = BytesMut::from(&rx_buf[..n]);
-                resp_buf.clear();
-                match endpoint.handle(rx_now, from, None, None, data, &mut resp_buf) {
-                    Some(DatagramEvent::NewConnection(incoming)) => {
-                        if conns.len() >= quic_cfg.max_inbound_connections {
-                            let tx = endpoint.refuse(incoming, &mut resp_buf);
-                            let len = tx.size.min(resp_buf.len());
-                            if len > 0 {
-                                tx_datagrams.push_back((tx.destination, resp_buf[..len].to_vec()));
-                            }
-                            continue;
-                        }
-                        resp_buf.clear();
-                        if let Ok((ch, conn)) =
-                            endpoint.accept(incoming, rx_now, &mut resp_buf, None)
-                        {
-                            conns.insert(ch, QuicConnSlot::new(conn, from, priority_reserved_pct));
-                        }
-                        if !resp_buf.is_empty() {
-                            tx_datagrams.push_back((from, resp_buf.clone()));
-                        }
-                    }
-                    Some(DatagramEvent::ConnectionEvent(ch, cev)) => {
-                        if let Some(slot) = conns.get_mut(&ch) {
-                            slot.conn.handle_event(cev);
-                        }
-                    }
-                    Some(DatagramEvent::Response(tx)) => {
-                        let len = tx.size.min(resp_buf.len());
-                        if len > 0 {
-                            tx_datagrams.push_back((tx.destination, resp_buf[..len].to_vec()));
-                        }
-                    }
-                    None => {}
-                }
+                engine.handle_inbound_datagram(Instant::now(), from, &rx_buf[..n]);
             }
             QuicWakeEvent::Udp(None) => {}
             QuicWakeEvent::Outbound(Some(env)) => {
-                enqueue_outbound_env(
-                    env,
-                    &filter,
-                    &mut endpoint,
-                    &quic_cfg,
-                    &mut conns,
-                    &mut peer_handles,
-                    priority_reserved_pct,
-                );
-                // Drain any additional queued envelopes in one batch before flushing.
+                let now = Instant::now();
+                engine.enqueue_outbound(now, env);
                 while let Ok(more) = outbound_rx.try_recv() {
-                    enqueue_outbound_env(
-                        more,
-                        &filter,
-                        &mut endpoint,
-                        &quic_cfg,
-                        &mut conns,
-                        &mut peer_handles,
-                        priority_reserved_pct,
-                    );
+                    engine.enqueue_outbound(now, more);
                 }
             }
-            QuicWakeEvent::Outbound(None) => break,
             QuicWakeEvent::Timeout => {
-                let tick_now = Instant::now();
-                for slot in conns.values_mut() {
-                    if slot.conn.poll_timeout().is_some_and(|dl| dl <= tick_now) {
-                        slot.conn.handle_timeout(tick_now);
-                    }
-                }
+                engine.handle_timeouts(Instant::now());
             }
         }
     }
 
-    let close_now = Instant::now();
-    for slot in conns.values_mut() {
-        slot.conn
-            .close(close_now, VarInt::from_u32(0), Bytes::from_static(b"shutdown"));
-    }
-    drive_all_connections(
-        close_now,
-        &mut endpoint,
-        &mut conns,
-        &mut peer_handles,
-        &inbound_tx,
-        &mut tx_datagrams,
-        &mut tx_scratch,
-        max_frame_bytes,
-        with_crc,
-    );
-    while let Some((dest, bytes)) = tx_datagrams.pop_front() {
+    engine.close_all(Instant::now());
+    while let Some((dest, bytes)) = engine.pop_tx_datagram() {
         let _ = socket.send_to(&bytes, dest).await;
-    }
-}
-
-fn enqueue_outbound_env(
-    env: ControlEnvelope,
-    filter: &PeerAddrFilter,
-    endpoint: &mut Endpoint,
-    quic_cfg: &GlommioQuicConfig,
-    conns: &mut HashMap<ConnectionHandle, QuicConnSlot>,
-    peer_handles: &mut HashMap<SocketAddr, ConnectionHandle>,
-    priority_reserved_pct: u8,
-) {
-    if !filter.allows(env.to_addr) {
-        return;
-    }
-    let tx_now = Instant::now();
-    let ch = if let Some(&existing) = peer_handles.get(&env.to_addr)
-        && conns.contains_key(&existing)
-    {
-        existing
-    } else {
-        match endpoint.connect(
-            tx_now,
-            quic_cfg.client_config.clone(),
-            env.to_addr,
-            &quic_cfg.server_name,
-        ) {
-            Ok((ch, conn)) => {
-                conns.insert(
-                    ch,
-                    QuicConnSlot::new(conn, env.to_addr, priority_reserved_pct),
-                );
-                peer_handles.insert(env.to_addr, ch);
-                ch
-            }
-            Err(_) => return,
-        }
-    };
-    if let Some(slot) = conns.get_mut(&ch) {
-        let _ = slot.outbound.push(MuxFrame {
-            channel: env.channel,
-            priority: env.channel.is_priority(),
-            payload: env.payload,
-        });
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn drive_all_connections(
-    now: Instant,
-    endpoint: &mut Endpoint,
-    conns: &mut HashMap<ConnectionHandle, QuicConnSlot>,
-    peer_handles: &mut HashMap<SocketAddr, ConnectionHandle>,
-    inbound_tx: &LocalSender<InboundControl>,
-    tx_datagrams: &mut VecDeque<(SocketAddr, Vec<u8>)>,
-    tx_scratch: &mut Vec<u8>,
-    max_frame_bytes: usize,
-    with_crc: bool,
-) {
-    let handles: Vec<ConnectionHandle> = conns.keys().copied().collect();
-    let mut drained = Vec::new();
-
-    for ch in handles {
-        let Some(slot) = conns.get_mut(&ch) else {
-            continue;
-        };
-
-        while let Some(ev) = slot.conn.poll_endpoint_events() {
-            if let Some(cev) = endpoint.handle_event(ch, ev) {
-                slot.conn.handle_event(cev);
-            }
-        }
-
-        while let Some(ev) = slot.conn.poll() {
-            match ev {
-                Event::Connected => {
-                    slot.connected = true;
-                }
-                Event::ConnectionLost { .. } => {
-                    slot.connected = false;
-                }
-                Event::Stream(StreamEvent::Opened { dir: Dir::Uni }) => {
-                    while let Some(sid) = slot.conn.streams().accept(Dir::Uni) {
-                        slot.rx_streams
-                            .insert(sid, MuxFrameDecoder::new(max_frame_bytes, with_crc));
-                    }
-                }
-                Event::Stream(StreamEvent::Readable { id }) => {
-                    slot.rx_streams
-                        .entry(id)
-                        .or_insert_with(|| MuxFrameDecoder::new(max_frame_bytes, with_crc));
-                }
-                Event::Stream(StreamEvent::Opened { dir: Dir::Bi })
-                | Event::Stream(StreamEvent::Writable { .. })
-                | Event::Stream(StreamEvent::Available { .. })
-                | Event::Stream(StreamEvent::Finished { .. })
-                | Event::Stream(StreamEvent::Stopped { .. })
-                | Event::HandshakeDataReady
-                | Event::DatagramReceived
-                | Event::DatagramsUnblocked => {}
-            }
-        }
-
-        let mut finished_streams = Vec::new();
-        let mut protocol_error = false;
-        let remote = slot.remote;
-        for (&sid, decoder) in &mut slot.rx_streams {
-            let mut recv = slot.conn.recv_stream(sid);
-            match recv.read(true) {
-                Ok(mut chunks) => {
-                    let mut stream_eof = false;
-                    loop {
-                        match chunks.next(64 * 1024) {
-                            Ok(Some(chunk)) => {
-                                decoder.push_bytes(&chunk.bytes);
-                                loop {
-                                    match decoder.try_decode() {
-                                        Ok(Some(frame)) => {
-                                            let _ = inbound_tx.try_send(InboundControl {
-                                                from_addr: remote,
-                                                channel: frame.channel,
-                                                payload: frame.payload,
-                                            });
-                                        }
-                                        Ok(None) => break,
-                                        Err(_) => {
-                                            protocol_error = true;
-                                            break;
-                                        }
-                                    }
-                                }
-                                if protocol_error {
-                                    break;
-                                }
-                            }
-                            Ok(None) => {
-                                stream_eof = true;
-                                break;
-                            }
-                            Err(quinn_proto::ReadError::Blocked) => break,
-                            Err(quinn_proto::ReadError::Reset(_)) => {
-                                stream_eof = true;
-                                break;
-                            }
-                        }
-                    }
-                    let _ = chunks.finalize();
-                    if stream_eof {
-                        finished_streams.push(sid);
-                    }
-                }
-                Err(quinn_proto::ReadableError::ClosedStream)
-                | Err(quinn_proto::ReadableError::IllegalOrderedRead) => {
-                    finished_streams.push(sid);
-                }
-            }
-            if protocol_error {
-                break;
-            }
-        }
-        for sid in finished_streams {
-            slot.rx_streams.remove(&sid);
-        }
-        if protocol_error {
-            slot.conn
-                .close(now, VarInt::from_u32(1), Bytes::from_static(b"mux_framing_error"));
-        }
-
-        if slot.connected {
-            slot.prio_tx.flush_into(&mut slot.conn);
-            slot.bulk_tx.flush_into(&mut slot.conn);
-
-            while !slot.outbound.is_empty() {
-                if slot.prio_tx.pending.len() >= MAX_QUIC_STREAM_BUF_BYTES
-                    && slot.bulk_tx.pending.len() >= MAX_QUIC_STREAM_BUF_BYTES
-                {
-                    break;
-                }
-                let Some(frame) = slot.outbound.pop() else {
-                    break;
-                };
-                let wire = encode_mux_frame(frame.channel, &frame.payload, with_crc);
-                let target = if frame.priority {
-                    &mut slot.prio_tx
-                } else {
-                    &mut slot.bulk_tx
-                };
-                if target.id.is_none() {
-                    target.id = slot.conn.streams().open(Dir::Uni);
-                }
-                if target.id.is_some() && target.pending.len() < MAX_QUIC_STREAM_BUF_BYTES {
-                    target.pending.extend_from_slice(&wire);
-                    target.flush_into(&mut slot.conn);
-                }
-            }
-        }
-
-        for _ in 0..64 {
-            tx_scratch.clear();
-            let Some(transmit) = slot.conn.poll_transmit(now, 1, tx_scratch) else {
-                break;
-            };
-            let len = transmit.size.min(tx_scratch.len());
-            tx_datagrams.push_back((transmit.destination, tx_scratch[..len].to_vec()));
-        }
-
-        while let Some(ev) = slot.conn.poll_endpoint_events() {
-            if let Some(cev) = endpoint.handle_event(ch, ev) {
-                slot.conn.handle_event(cev);
-            }
-        }
-
-        if slot.conn.is_drained() {
-            drained.push((ch, slot.remote));
-        }
-    }
-
-    for (ch, remote) in drained {
-        conns.remove(&ch);
-        if peer_handles.get(&remote).copied() == Some(ch) {
-            peer_handles.remove(&remote);
-        }
     }
 }

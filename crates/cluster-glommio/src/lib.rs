@@ -50,13 +50,12 @@ use std::{
 #[cfg(feature = "quic")]
 use cluster_core::InboundControl;
 use cluster_core::{
-    AppOutcome, AppRequest, AppResponse, ClusterAction, ClusterBootConfig, ClusterEngine,
-    ControlChannel, ControlEnvelope, LocalWalStore, MembershipManifestEntry, MetalApp, MuxFrame,
-    MuxFrameDecoder, MuxOutboundQueue, NodeRuntimeInfo, PeerAddrFilter, PeerCapabilities,
-    SeedPeer, SharedPolicyHook, TransportCapabilities, bootstrap_lock_key, decode_bootstrap_record,
-    decode_membership_entry, encode_bootstrap_record, encode_membership_entry, encode_mux_frame,
-    filter_live_seed_peers, http_status_line, membership_object_key, membership_prefix,
-    select_bootstrap_voters,
+    AppOutcome, AppRequest, AppResponse, BootstrapStepOutcome, ClusterAction, ClusterBootConfig,
+    ClusterEngine, ControlChannel, ControlEnvelope, DiscoveryObject, DiscoveryObjectStore,
+    DiscoveryStoreError, LocalWalStore, MetalApp, MuxFrame, MuxFrameDecoder, MuxOutboundQueue,
+    NodeRuntimeInfo, PeerAddrFilter, PeerCapabilities, S3DiscoveryConfig, S3DiscoveryOrchestrator,
+    SeedPeer, SharedPolicyHook, TransportCapabilities, encode_forwarded_request_head,
+    encode_mux_frame, http_status_line, hydrate_latest_snapshot,
 };
 use futures_lite::{
     future,
@@ -71,7 +70,7 @@ use glommio::{
 use glommio_cluster_inspect::{AdminConfig, AdminMode, NvmeInspect};
 use http1_core::{
     Http1Error, Http1ResponseDecoder, ParsedUrl, encode_request_head, encode_response,
-    find_header_end, has_header_truthy, parse_content_length, parse_request_head,
+    find_header_end, parse_content_length, parse_request_head,
 };
 use s3_core::{
     ObjectStore, ObjectStoreError, PutCondition, S3Client, S3Clock, S3CoreConfig, S3HttpClient,
@@ -133,14 +132,60 @@ impl S3Clock for GlommioS3Clock {
     }
 }
 
-/// Pure-Rust HTTP/1.1 [`S3HttpClient`] over [`glommio::net::TcpStream`] + [`http1_core`].
-#[derive(Clone, Copy, Debug, Default)]
-pub struct GlommioS3HttpClient;
+/// Pure-Rust HTTP/1.1 & HTTPS (TLS 1.3) [`S3HttpClient`] over
+/// [`glommio::net::TcpStream`] + [`http1_core`].
+#[derive(Clone, Default)]
+pub struct GlommioS3HttpClient {
+    #[cfg(feature = "tls")]
+    tls_config: Option<Arc<rustls::ClientConfig>>,
+}
+
+impl std::fmt::Debug for GlommioS3HttpClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        #[cfg(feature = "tls")]
+        let custom_tls = self.tls_config.is_some();
+        #[cfg(not(feature = "tls"))]
+        let custom_tls = false;
+        f.debug_struct("GlommioS3HttpClient")
+            .field("custom_tls", &custom_tls)
+            .finish()
+    }
+}
+
+impl GlommioS3HttpClient {
+    /// Creates an S3 HTTP/1.1 client using WebPKI roots for `https://` endpoints
+    /// when `feature = "tls"` is enabled.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Creates an S3 HTTP/1.1 client using a custom [`rustls::ClientConfig`] for
+    /// `https://` endpoints (such as private CA or mTLS object stores).
+    #[cfg(feature = "tls")]
+    #[must_use]
+    pub fn with_tls_config(tls_config: Arc<rustls::ClientConfig>) -> Self {
+        Self {
+            tls_config: Some(tls_config),
+        }
+    }
+}
 
 impl S3HttpClient for GlommioS3HttpClient {
     async fn send(&self, req: S3HttpRequest) -> Result<S3HttpResponse, ObjectStoreError> {
         let timeout = req.timeout;
-        match glommio::future::timeout(timeout, send_s3_http_once(req)).await {
+        #[cfg(feature = "tls")]
+        let tls_cfg = self.tls_config.clone();
+        match glommio::future::timeout(
+            timeout,
+            send_s3_http_once(
+                req,
+                #[cfg(feature = "tls")]
+                tls_cfg,
+            ),
+        )
+        .await
+        {
             Ok(res) => res,
             Err(_) => Err(ObjectStoreError::Transient(String::from(
                 "Glommio S3 HTTP request timed out",
@@ -163,28 +208,52 @@ fn map_http1_error(err: Http1Error) -> ObjectStoreError {
     }
 }
 
-async fn send_s3_http_once(req: S3HttpRequest) -> Result<S3HttpResponse, ObjectStoreError> {
+async fn send_s3_http_once(
+    req: S3HttpRequest,
+    #[cfg(feature = "tls")] custom_tls: Option<Arc<rustls::ClientConfig>>,
+) -> Result<S3HttpResponse, ObjectStoreError> {
     let parsed = ParsedUrl::parse(&req.url).map_err(map_http1_error)?;
+    #[cfg(not(feature = "tls"))]
     if parsed.is_https {
         return Err(ObjectStoreError::InvalidConfig(String::from(
-            "GlommioS3HttpClient supports plain http:// endpoints",
+            "GlommioS3HttpClient requires feature = \"tls\" for https:// endpoints",
         )));
     }
     let head = encode_request_head(req.method.as_str(), &parsed, &req.headers, req.body.len())
         .map_err(map_http1_error)?;
-    let mut tcp = TcpStream::connect((parsed.host.as_str(), parsed.port))
+    let tcp = TcpStream::connect((parsed.host.as_str(), parsed.port))
         .await
         .map_err(|e| ObjectStoreError::Io(format!("connect: {e}")))?;
     let _ = tcp.set_nodelay(true);
-    tcp.write_all(&head)
+
+    #[cfg(feature = "tls")]
+    let mut stream = if parsed.is_https {
+        let host_clean = parsed.host.trim_start_matches('[').trim_end_matches(']');
+        let sni = rustls_pki_types::ServerName::try_from(host_clean.to_owned())
+            .map_err(|e| ObjectStoreError::InvalidConfig(format!("s3 tls server name: {e}")))?;
+        let tls_cfg = custom_tls.unwrap_or_else(crate::tls::default_https_client_config);
+        let tls = crate::tls::GlommioTlsStream::connect(tcp, tls_cfg, sni)
+            .await
+            .map_err(|e| ObjectStoreError::Io(format!("tls handshake: {e}")))?;
+        GlommioConnStream::Tls(Box::new(tls))
+    } else {
+        GlommioConnStream::Plain(tcp)
+    };
+    #[cfg(not(feature = "tls"))]
+    let mut stream = GlommioConnStream::Plain(tcp);
+
+    stream
+        .write_all(&head)
         .await
         .map_err(|e| ObjectStoreError::Io(format!("write head: {e}")))?;
     if !req.body.is_empty() {
-        tcp.write_all(&req.body)
+        stream
+            .write_all(&req.body)
             .await
             .map_err(|e| ObjectStoreError::Io(format!("write body: {e}")))?;
     }
-    tcp.flush()
+    stream
+        .flush()
         .await
         .map_err(|e| ObjectStoreError::Io(format!("flush: {e}")))?;
 
@@ -192,7 +261,7 @@ async fn send_s3_http_once(req: S3HttpRequest) -> Result<S3HttpResponse, ObjectS
         .with_max_header_bytes(s3_core::MAX_HTTP_HEADER_BYTES);
     let mut tmp = vec![0u8; 8192];
     loop {
-        let n = tcp
+        let n = stream
             .read(&mut tmp)
             .await
             .map_err(|e| ObjectStoreError::Io(format!("read: {e}")))?;
@@ -833,7 +902,7 @@ async fn run_glommio_cluster_node_inner<A: MetalApp + 'static>(
             .with_region(cfg.boot.s3_region.clone())
             .with_virtual_host_style(!cfg.boot.s3_path_style);
             Some(
-                S3Client::new(s3_cfg, GlommioS3HttpClient, GlommioS3Clock)
+                S3Client::new(s3_cfg, GlommioS3HttpClient::new(), GlommioS3Clock)
                     .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("s3: {e}")))?,
             )
         } else {
@@ -887,44 +956,33 @@ async fn run_glommio_cluster_node_inner<A: MetalApp + 'static>(
     let priority_pct = cfg.boot.policy.transport.control_priority_reserved_pct;
     let with_crc = cfg.boot.policy.security.require_crc32c;
 
-    let discovery_cfg = cfg.boot.s3_discovery_enabled().then(|| GlommioS3DiscoveryConfig {
-        cluster_name: cfg.boot.cluster_name.clone(),
-        custom_prefix: cfg.boot.discovery_s3_prefix.clone(),
-        node_id: addrs.node_id,
+    let discovery_cfg = S3DiscoveryConfig::from_boot_config(
+        &cfg.boot,
+        addrs.node_id,
         node_epoch,
-        az: cfg.boot.az.clone(),
-        control_addr: addrs.swim_addr,
-        app_addr: addrs.app_addr,
-        ttl_secs: cfg.boot.discovery_ttl.as_secs().max(1),
-        bootstrap_expect: cfg.boot.bootstrap_expect.max(1) as usize,
-        poll_interval: cfg.discovery_poll_interval.max(Duration::from_millis(50)),
-    });
+        addrs.swim_addr,
+        addrs.app_addr,
+        cfg.discovery_poll_interval,
+    );
 
     if let (Some(disc), Some(client)) = (discovery_cfg.as_ref(), s3_client.as_ref())
         && (cfg.boot.initial_voters.is_empty() || cfg.boot.seeds.is_empty())
     {
+        let orch = S3DiscoveryOrchestrator::new(disc.clone());
         match glommio_s3_bootstrap_discovery(
             client,
-            disc,
+            &orch,
             cfg.discovery_bootstrap_timeout,
             &shutdown,
         )
         .await
         {
             Ok((voters, discovered_seeds)) => {
-                if cfg.boot.initial_voters.is_empty() {
-                    cfg.boot.initial_voters = voters;
-                }
-                for seed in discovered_seeds {
-                    if !cfg
-                        .boot
-                        .seeds
-                        .iter()
-                        .any(|s| s.node_id == seed.node_id && s.swim_addr == seed.swim_addr)
-                    {
-                        cfg.boot.seeds.push(seed);
-                    }
-                }
+                S3DiscoveryOrchestrator::merge_bootstrap_into_config(
+                    &mut cfg.boot,
+                    voters,
+                    discovered_seeds,
+                );
             }
             Err(err) => {
                 let io_err = io::Error::other(err);
@@ -1586,123 +1644,83 @@ async fn mux_peer_tx_loop(
     }
 }
 
-#[derive(Clone)]
-struct GlommioS3DiscoveryConfig {
-    cluster_name: String,
-    custom_prefix: Option<String>,
-    node_id: u32,
-    node_epoch: u64,
-    az: String,
-    control_addr: SocketAddr,
-    app_addr: SocketAddr,
-    ttl_secs: u64,
-    bootstrap_expect: usize,
-    poll_interval: Duration,
-}
+struct S3StoreAdapter<'a, S>(&'a S);
 
-async fn glommio_s3_publish_self(
-    client: &S3Client<GlommioS3HttpClient, GlommioS3Clock>,
-    disc: &GlommioS3DiscoveryConfig,
-) {
-    let key = membership_object_key(
-        &disc.cluster_name,
-        disc.custom_prefix.as_deref(),
-        disc.node_id,
-    );
-    let entry = MembershipManifestEntry {
-        node_id: disc.node_id,
-        node_epoch: disc.node_epoch,
-        az: disc.az.clone(),
-        control_addr: disc.control_addr,
-        app_addr: disc.app_addr,
-        updated_unix_secs: unix_now_secs(),
-    };
-    let _ = client
-        .put(&key, encode_membership_entry(&entry), PutCondition::Overwrite)
-        .await;
-}
-
-async fn glommio_s3_read_manifests(
-    client: &S3Client<GlommioS3HttpClient, GlommioS3Clock>,
-    disc: &GlommioS3DiscoveryConfig,
-) -> Vec<MembershipManifestEntry> {
-    let prefix = membership_prefix(&disc.cluster_name, disc.custom_prefix.as_deref());
-    let Ok(objs) = client.list_prefix(&prefix).await else {
-        return Vec::new();
-    };
-    let mut entries = Vec::with_capacity(objs.len());
-    for obj in objs {
-        if let Ok(got) = client.get(&obj.key).await
-            && let Some(entry) = decode_membership_entry(&got.bytes)
-        {
-            entries.push(entry);
-        }
+impl<S: ObjectStore> DiscoveryObjectStore for S3StoreAdapter<'_, S> {
+    async fn put_overwrite(&self, key: &str, bytes: Vec<u8>) -> Result<(), DiscoveryStoreError> {
+        self.0
+            .put(key, bytes, PutCondition::Overwrite)
+            .await
+            .map(|_| ())
+            .map_err(map_store_err)
     }
-    entries
+
+    async fn put_if_not_exists(
+        &self,
+        key: &str,
+        bytes: Vec<u8>,
+    ) -> Result<(), DiscoveryStoreError> {
+        self.0
+            .put(key, bytes, PutCondition::IfNotExists)
+            .await
+            .map(|_| ())
+            .map_err(map_store_err)
+    }
+
+    async fn get_object(&self, key: &str) -> Result<DiscoveryObject, DiscoveryStoreError> {
+        let got = self.0.get(key).await.map_err(map_store_err)?;
+        Ok(DiscoveryObject {
+            etag: got.etag,
+            bytes: got.bytes,
+        })
+    }
+
+    async fn list_keys(&self, prefix: &str) -> Result<Vec<String>, DiscoveryStoreError> {
+        let objs = self.0.list_prefix(prefix).await.map_err(map_store_err)?;
+        Ok(objs.into_iter().map(|o| o.key).collect())
+    }
+
+    async fn delete_object(&self, key: &str) -> Result<(), DiscoveryStoreError> {
+        self.0.delete(key).await.map_err(map_store_err)
+    }
+}
+
+fn map_store_err(err: ObjectStoreError) -> DiscoveryStoreError {
+    match &err {
+        ObjectStoreError::NotFound(m) => DiscoveryStoreError::NotFound(m.clone()),
+        ObjectStoreError::PreconditionFailed { .. } => {
+            DiscoveryStoreError::PreconditionFailed(err.to_string())
+        }
+        _ => DiscoveryStoreError::Other(err.to_string()),
+    }
 }
 
 async fn glommio_s3_bootstrap_discovery(
     client: &S3Client<GlommioS3HttpClient, GlommioS3Clock>,
-    disc: &GlommioS3DiscoveryConfig,
+    orch: &S3DiscoveryOrchestrator,
     timeout: Duration,
     shutdown: &Arc<AtomicBool>,
 ) -> Result<(Vec<u32>, Vec<SeedPeer>), String> {
-    let lock_key = bootstrap_lock_key(&disc.cluster_name, disc.custom_prefix.as_deref());
+    let store = S3StoreAdapter(client);
     let deadline = Instant::now() + timeout;
     loop {
         if shutdown.load(Ordering::Acquire) {
             return Err(String::from("shutdown during Glommio S3 bootstrap discovery"));
         }
-        glommio_s3_publish_self(client, disc).await;
-        let now_secs = unix_now_secs();
-        let entries = glommio_s3_read_manifests(client, disc).await;
-        let mut live_seeds =
-            filter_live_seed_peers(&entries, disc.node_id, now_secs, disc.ttl_secs);
-
-        match client.get(&lock_key).await {
-            Ok(got) => {
-                if let Some((voters, boot_addr)) = decode_bootstrap_record(&got.bytes) {
-                    if boot_addr != disc.control_addr
-                        && !live_seeds.iter().any(|s| s.swim_addr == boot_addr)
-                    {
-                        live_seeds.push(SeedPeer {
-                            node_id: voters.first().copied().unwrap_or(0),
-                            swim_addr: boot_addr,
-                        });
-                    }
-                    return Ok((voters, live_seeds));
-                }
-            }
-            Err(ObjectStoreError::NotFound(_)) => {
-                if let Some(voters) = select_bootstrap_voters(
-                    &entries,
-                    disc.node_id,
-                    disc.bootstrap_expect,
-                    now_secs,
-                    disc.ttl_secs,
-                ) {
-                    let payload = encode_bootstrap_record(&voters, disc.control_addr);
-                    match client
-                        .put(&lock_key, payload, PutCondition::IfNotExists)
-                        .await
-                    {
-                        Ok(_) => return Ok((voters, live_seeds)),
-                        Err(ObjectStoreError::PreconditionFailed { .. }) => continue,
-                        Err(_) => {}
-                    }
-                }
-            }
-            Err(_) => {}
+        match orch.bootstrap_step(&store, unix_now_secs()).await {
+            BootstrapStepOutcome::JoinedExisting { voters, seeds }
+            | BootstrapStepOutcome::WonLock { voters, seeds } => return Ok((voters, seeds)),
+            BootstrapStepOutcome::RetryImmediate => continue,
+            BootstrapStepOutcome::Pending { .. } => {}
         }
-
         if Instant::now() >= deadline {
             return Err(format!(
                 "timed out after {}ms waiting for S3 bootstrap_expect={} peers",
                 timeout.as_millis(),
-                disc.bootstrap_expect
+                orch.config().bootstrap_expect
             ));
         }
-        sleep(disc.poll_interval.min(Duration::from_millis(150))).await;
+        sleep(orch.config().poll_interval.min(Duration::from_millis(150))).await;
     }
 }
 
@@ -1713,7 +1731,7 @@ async fn s3_worker_loop<A: MetalApp>(
     state: Rc<RefCell<NodeState<A>>>,
     sender: Rc<ControlSender>,
     s3_tx: Option<Rc<LocalSender<S3Job>>>,
-    discovery: Option<GlommioS3DiscoveryConfig>,
+    discovery: Option<S3DiscoveryConfig>,
 ) {
     enum WorkerWake {
         Job(Option<S3Job>),
@@ -1721,9 +1739,10 @@ async fn s3_worker_loop<A: MetalApp>(
         DiscoveryTick,
     }
 
-    let mut next_disc_at = discovery
+    let orch = discovery.map(S3DiscoveryOrchestrator::new);
+    let mut next_disc_at = orch
         .as_ref()
-        .map(|d| Instant::now() + d.poll_interval);
+        .map(|o| Instant::now() + o.config().poll_interval);
 
     loop {
         let wake = if let Some(deadline) = next_disc_at {
@@ -1758,16 +1777,11 @@ async fn s3_worker_loop<A: MetalApp>(
             WorkerWake::Job(None) => break,
             WorkerWake::Job(Some(j)) => j,
             WorkerWake::DiscoveryTick => {
-                if let Some(ref disc) = discovery {
-                    next_disc_at = Some(Instant::now() + disc.poll_interval);
-                    glommio_s3_publish_self(&client, disc).await;
-                    let entries = glommio_s3_read_manifests(&client, disc).await;
-                    let seeds = filter_live_seed_peers(
-                        &entries,
-                        disc.node_id,
-                        unix_now_secs(),
-                        disc.ttl_secs,
-                    );
+                if let Some(ref o) = orch {
+                    next_disc_at = Some(Instant::now() + o.config().poll_interval);
+                    let seeds = o
+                        .refresh_seeds(&S3StoreAdapter(&client), unix_now_secs())
+                        .await;
                     if !seeds.is_empty() {
                         let actions = {
                             let mut st = state.borrow_mut();
@@ -1822,7 +1836,7 @@ async fn s3_worker_loop<A: MetalApp>(
                 }
             }
             S3Job::Hydrate { tablet_id, prefix } => {
-                let res = hydrate_latest(&client, &prefix).await;
+                let res = hydrate_latest_snapshot(&S3StoreAdapter(&client), &prefix).await;
                 let latency_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
                 let mut st = state.borrow_mut();
                 let now_ns = st.now_ns();
@@ -1854,7 +1868,7 @@ async fn s3_worker_loop<A: MetalApp>(
                         None,
                         latency_ms,
                         false,
-                        Some(err),
+                        Some(err.to_string()),
                         now_ns,
                     ),
                 }
@@ -1866,26 +1880,9 @@ async fn s3_worker_loop<A: MetalApp>(
     }
 
     // Best-effort clean deregistration from S3 discovery on graceful shutdown.
-    if let Some(ref disc) = discovery {
-        let key = membership_object_key(
-            &disc.cluster_name,
-            disc.custom_prefix.as_deref(),
-            disc.node_id,
-        );
-        let _ = client.delete(&key).await;
+    if let Some(ref o) = orch {
+        o.deregister_self(&S3StoreAdapter(&client)).await;
     }
-}
-
-async fn hydrate_latest(
-    client: &S3Client<GlommioS3HttpClient, GlommioS3Clock>,
-    prefix: &str,
-) -> Result<Option<(String, String, Vec<u8>)>, String> {
-    let objs = client.list_prefix(prefix).await.map_err(|e| e.to_string())?;
-    let Some(latest) = objs.into_iter().max_by(|a, b| a.key.cmp(&b.key)) else {
-        return Ok(None);
-    };
-    let out = client.get(&latest.key).await.map_err(|e| e.to_string())?;
-    Ok(Some((latest.key, out.etag, out.bytes)))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2028,12 +2025,10 @@ async fn handle_http_conn<A: MetalApp>(
     let method = head.method.to_owned();
     let path = head.path.to_owned();
     let raw_path = head.raw_path.to_owned();
-    let forwarded = has_header_truthy(head.headers_raw, "x-glommio-forwarded");
-    let no_forward = has_header_truthy(head.headers_raw, "x-glommio-no-forward")
-        || raw_path.split_once('?').is_some_and(|(_, qs)| {
-            qs.split('&')
-                .any(|p| p == "no_forward=1" || p == "no_forward=true")
-        });
+    let parsed_flags =
+        AppRequest::from_http_parts(&method, &path, &raw_path, head.headers_raw, &[]);
+    let forwarded = parsed_flags.forwarded;
+    let no_forward = parsed_flags.no_forward;
 
     let mut body = buf.split_off(hdr_end + 4);
     while body.len() < content_len {
@@ -2140,11 +2135,7 @@ async fn forward_http_request(
     let scheme = if fwd_tls.is_some() { "https" } else { "http" };
     #[cfg(not(feature = "tls"))]
     let scheme = "http";
-    let url = format!("{scheme}://{owner_addr}{raw_path}");
-    let parsed = ParsedUrl::parse(&url).map_err(|e| format!("{e}"))?;
-    let headers = vec![(String::from("x-glommio-forwarded"), String::from("1"))];
-    let head = encode_request_head(method, &parsed, &headers, body.len())
-        .map_err(|e| format!("{e}"))?;
+    let head = encode_forwarded_request_head(scheme, owner_addr, method, raw_path, body.len())?;
 
     let tcp = glommio::future::timeout(timeout, TcpStream::connect(owner_addr))
         .await

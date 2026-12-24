@@ -12,20 +12,19 @@ categories             = ["asynchronous", "network-programming"]
 
 [features]
 default = ["tls", "quic"]
-tls     = ["dep:rustls", "dep:rustls-pki-types"]
-quic    = ["tls", "dep:bytes", "dep:quinn-proto"]
+tls     = ["cluster-core/tls", "dep:rustls", "dep:rustls-pki-types", "dep:webpki-roots"]
+quic    = ["tls", "cluster-core/quic"]
 
 [dependencies]
-bytes                   = { version = "1", optional = true }
-cluster-core            = { git = "https://github.com/slipstreamhq/cluster-core.git", rev = "86747c2", features = ["std", "partitioned"] }
+cluster-core            = { git = "https://github.com/slipstreamhq/cluster-core.git", rev = "f7289c1", features = ["std", "partitioned"] }
 futures-lite            = "2"
 glommio                 = { git = "https://github.com/glommio/glommio.git", rev = "689063b8" }
 glommio-cluster-inspect = { git = "https://github.com/slipstreamhq/cluster-inspect.git", rev = "57ba523" }
 http1-core              = { git = "https://github.com/slipstreamhq/http1-core.git", rev = "1a699c6" }
-quinn-proto             = { version = "0.11", default-features = false, features = ["rustls-ring"], optional = true }
 rustls                  = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
 rustls-pki-types        = { version = "1.13", optional = true }
-s3-core                 = { git = "https://github.com/slipstreamhq/s3-core.git", rev = "10031c8" }
+s3-core                 = { git = "https://github.com/slipstreamhq/s3-core.git", rev = "575f11d" }
+webpki-roots            = { version = "1", optional = true }
 
 [dev-dependencies]
 glommio-metal-ticker-app = { path = "../ticker-app" }
