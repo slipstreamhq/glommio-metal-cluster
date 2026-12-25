@@ -914,6 +914,32 @@ for nid in (keep_a, keep_b, 5):
     assert http_req("POST", f"http://{node_ips[nid]}:8080/checkpoint", b"")[0] == 200
 time.sleep(0.8)
 
+# 4b-rpo0. Live Bare-Metal `?durable=s3` (HttpDeferredToken + multi-core RSS AP forwarding):
+#          1) Must fail closed (503) on S3 PUT 503 with ZERO dirty read.
+#          2) Once healed, write a key owned by `keep_a` with `?durable=s3` WITHOUT calling
+#             `/checkpoint`, then IMMEDIATELY SIGKILL `keep_a` and prove RPO = 0 recovery!
+assert http_req("POST", f"{ctrl_base}/s3-fault/fail-put", b"")[0] == 200
+fd_code, fd_body = http_req("PUT", f"http://{node_ips[keep_a]}:8080/kv/bm-dur-fail?durable=s3", b"MUST_NOT_COMMIT")
+assert fd_code == 503, f"?durable=s3 must fail closed on S3 PUT 503, got {fd_code} {fd_body!r}"
+dg_code, _ = http_req("GET", f"http://{node_ips[keep_a]}:8080/kv/bm-dur-fail")
+assert dg_code == 404, f"failed ?durable=s3 must not pollute RAM (got {dg_code})"
+assert http_req("POST", f"{ctrl_base}/s3-fault/none", b"")[0] == 200
+
+durable_key = None
+for cand_i in range(48):
+    ck = f"bm-rpo0-s3-{cand_i:02d}"
+    inv_d = now_ns()
+    dc, db = http_req("PUT", f"http://{node_ips[keep_a]}:8080/kv/{ck}?durable=s3", b"baremetal-rpo0-ok")
+    cmp_d = now_ns()
+    assert dc == 200, f"?durable=s3 PUT {ck} failed: {dc} {db!r}"
+    history.append((ck, inv_d, cmp_d, "put", "baremetal-rpo0-ok", "put_ok"))
+    meta = json.loads(db)
+    if meta.get("node") == keep_a:
+        durable_key = ck
+        break
+assert durable_key is not None, f"expected at least one ?durable=s3 key owned by node-{keep_a}"
+print(f"    Bare-metal ?durable=s3 VERIFIED on owner node-{keep_a} (key={durable_key}, zero /checkpoint before SIGKILL)")
+
 # 4c. Inject S3 GET 503 BEFORE SIGKILLing active voter keep_a!
 assert http_req("POST", f"{ctrl_base}/s3-fault/fail-get", b"")[0] == 200
 assert http_req("POST", f"{ctrl_base}/kill/{keep_a}", b"")[0] == 200
@@ -989,6 +1015,15 @@ for ck, exp in (("cas-00", "cas-v2-00"), ("cas-01", cas01_winner)):
     cmp_t = now_ns()
     assert code == 200 and body.decode() == exp, (ck, code, body, exp)
     history.append((ck, inv, cmp_t, "get", body.decode(), "get_ok"))
+
+inv_dr = now_ns()
+dr_code, dr_body = http_req("GET", f"http://{node_ips[5]}:8080/kv/{durable_key}")
+cmp_dr = now_ns()
+assert dr_code == 200 and dr_body == b"baremetal-rpo0-ok", (
+    f"RPO=0 VIOLATION: ?durable=s3 key {durable_key} lost after SIGKILL of node-{keep_a}: {dr_code} {dr_body!r}"
+)
+history.append((durable_key, inv_dr, cmp_dr, "get", dr_body.decode(), "get_ok"))
+print(f"    Bare-metal ?durable=s3 RPO=0 failover VERIFIED: {durable_key} survived immediate SIGKILL of node-{keep_a}!")
 
 inv_sr = now_ns()
 sr_code, sr_body = http_req("GET", f"http://{node_ips[5]}:8080/kv/chaos-set")

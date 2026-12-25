@@ -157,6 +157,7 @@ struct FaultS3State {
     injected_put_503s: AtomicUsize,
     injected_get_503s: AtomicUsize,
     injected_corrupts: AtomicUsize,
+    deleted_objects: AtomicUsize,
 }
 
 struct FaultS3Server {
@@ -341,6 +342,11 @@ fn handle_fault_s3_conn(sock: &mut TcpStream, st: &FaultS3State) {
                 &mut wire,
             );
         }
+    } else if method == "DELETE" {
+        if st.objects.lock().unwrap().remove(&key).is_some() {
+            st.deleted_objects.fetch_add(1, Ordering::SeqCst);
+        }
+        encode_response("204 No Content", "text/plain", b"", false, None, &mut wire);
     }
     let _ = sock.write_all(&wire);
     let _ = sock.flush();
@@ -1424,6 +1430,255 @@ fn glommio_jepsen_wal_bitflip_fails_closed_and_kill_all_cas_set_recovery() {
     set_hist
         .check()
         .expect("live Glommio io_uring kill-all Set-Append history must be monotonic");
+
+    for h in rebooted {
+        h.shutdown();
+    }
+    let _ = std::fs::remove_dir_all(&base_dir);
+}
+
+#[test]
+fn glommio_jepsen_rpo_zero_uring_wal_replay_compaction_durable_s3_and_gc() {
+    let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let s3 = FaultS3Server::start(ip);
+    let base_dir = std::env::temp_dir().join(format!(
+        "glommio-jepsen-rpo0-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&base_dir);
+    let dirs: Vec<std::path::PathBuf> = (1..=3).map(|i| base_dir.join(format!("n{i}"))).collect();
+
+    let port_pairs: Vec<(u16, u16)> = (0..3).map(|_| pick_free_udp_pair(ip)).collect();
+    let seeds: Vec<SeedPeer> = port_pairs
+        .iter()
+        .enumerate()
+        .map(|(i, &(sw, _))| SeedPeer {
+            node_id: (i + 1) as u32,
+            swim_addr: SocketAddr::new(ip, sw),
+        })
+        .collect();
+
+    let spawn_cluster = |epoch: u64| -> Vec<GlommioClusterNodeHandle> {
+        let mut hs = Vec::new();
+        for (idx, &(sw, rf)) in port_pairs.iter().enumerate() {
+            let nid = (idx + 1) as u32;
+            let boot = ClusterBootConfig {
+                cluster_name: String::from("glommio-rpo0"),
+                node_id: Some(nid),
+                az: format!("az-{nid}"),
+                num_tablets: 12,
+                swim_port: sw,
+                raft_port: rf,
+                app_port: 0,
+                initial_voters: vec![1, 2, 3],
+                quarantine_grace: Duration::from_millis(800),
+                s3_checkpoint_interval: Duration::from_secs(60),
+                s3_snapshot_retention: 2,
+                s3_endpoint: format!("http://{}", s3.addr),
+                s3_bucket: String::from("grpo0-bkt"),
+                s3_path_style: true,
+                admin: AdminConfig::dedicated(0, "/_glommio"),
+                seeds: seeds.clone(),
+                ..Default::default()
+            };
+            let h = spawn_glommio_cluster_node(
+                || KvApp,
+                GlommioHostConfig::new(boot, ip)
+                    .with_transport(GlommioTransportKind::Udp)
+                    .with_data_dir(dirs[idx].clone())
+                    .with_node_epoch(epoch),
+            )
+            .expect("spawn glommio rpo0 node");
+            hs.push(h);
+        }
+        hs
+    };
+
+    let handles = spawn_cluster(1);
+    for _ in 0..80 {
+        let mut ready = 0usize;
+        for h in &handles {
+            if let Some(snap) = fetch_inspect(h.admin_addr().unwrap())
+                && snap.raft.leader_id.is_some()
+                && snap.raft.last_applied >= 1
+                && snap.tablets.iter().all(|t| t.state == "Active")
+            {
+                ready += 1;
+            }
+        }
+        if ready == 3 {
+            break;
+        }
+        thread::sleep(Duration::from_millis(80));
+    }
+
+    let t0 = Instant::now();
+    let mut kv_hist = LinearizabilityHistory::new();
+
+    // 1. Write 11 keys (including '=' in key + DELETE) with ZERO S3 checkpoints!
+    let keys: Vec<String> = (0..11)
+        .map(|i| if i == 0 { String::from("uring=k=0") } else { format!("grpo-k{i:02}") })
+        .collect();
+    for (i, k) in keys.iter().enumerate() {
+        let inv = t0.elapsed().as_nanos() as u64;
+        let val = format!("uring-wal-val-{i}");
+        let (st, _) =
+            http_call_opt(handles[0].app_addr(), "PUT", &format!("/kv/{k}"), val.as_bytes())
+                .expect("put before crash");
+        let cmp = t0.elapsed().as_nanos() as u64;
+        assert_eq!(st, 200);
+        kv_hist.record(
+            1,
+            inv,
+            cmp,
+            KvOpKind::Put {
+                key: k.clone(),
+                value: val.into_bytes(),
+            },
+            KvOutcome::PutOk,
+        );
+    }
+    let (st_dp, _) = http_call_opt(handles[0].app_addr(), "PUT", "/kv/grpo-del", b"tmp").unwrap();
+    assert_eq!(st_dp, 200);
+    let (st_d, _) = http_call_opt(handles[0].app_addr(), "DELETE", "/kv/grpo-del", b"").unwrap();
+    assert_eq!(st_d, 200);
+    assert_eq!(
+        s3.state.objects.lock().unwrap().len(),
+        0,
+        "S3 must have 0 snapshots before kill-all so recovery comes strictly from io_uring tablet.wal"
+    );
+
+    // 2. Shutdown all 3 nodes, append torn-tail bytes to every tablet.wal, and reboot!
+    for h in handles {
+        h.shutdown();
+    }
+    for dir in &dirs {
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(dir.join("tablet.wal"))
+            .expect("open tablet.wal for torn tail");
+        f.write_all(&[0xDE, 0xAD, 0xBE, 0xEF, 0x7C]).unwrap();
+    }
+
+    let mut rebooted = spawn_cluster(2);
+    for _ in 0..80 {
+        let mut ready = 0usize;
+        for h in &rebooted {
+            if let Some(snap) = fetch_inspect(h.admin_addr().unwrap())
+                && snap.raft.leader_id.is_some()
+                && snap.raft.last_applied >= 1
+                && snap.tablets.iter().all(|t| t.state == "Active")
+            {
+                ready += 1;
+            }
+        }
+        if ready == 3 {
+            break;
+        }
+        thread::sleep(Duration::from_millis(80));
+    }
+
+    for (i, k) in keys.iter().enumerate() {
+        let inv = t0.elapsed().as_nanos() as u64;
+        let (st, body) = http_call_opt(rebooted[1].app_addr(), "GET", &format!("/kv/{k}"), b"")
+            .expect("get after reboot");
+        let cmp = t0.elapsed().as_nanos() as u64;
+        assert_eq!(st, 200, "key {k} must survive crash via io_uring tablet.wal replay");
+        assert_eq!(body, format!("uring-wal-val-{i}").as_bytes());
+        kv_hist.record(
+            2,
+            inv,
+            cmp,
+            KvOpKind::Get { key: k.clone() },
+            KvOutcome::GetOk(Some(body)),
+        );
+    }
+    let (st_gone, _) = http_call_opt(rebooted[1].app_addr(), "GET", "/kv/grpo-del", b"").unwrap();
+    assert_eq!(st_gone, 404);
+
+    // 3. Synchronous `?durable=s3`: fails closed on S3 503 with zero dirty reads,
+    //    then succeeds and survives TOTAL NODE + WAL DIRECTORY DESTRUCTION!
+    s3.state.fail_put.store(true, Ordering::SeqCst);
+    let (st_fail, _) = http_call_opt(
+        rebooted[0].app_addr(),
+        "PUT",
+        "/kv/glommio-durable-s3?durable=s3",
+        b"MUST_NOT_COMMIT",
+    )
+    .unwrap();
+    assert_eq!(st_fail, 503);
+    let (st_dirty, _) =
+        http_call_opt(rebooted[0].app_addr(), "GET", "/kv/glommio-durable-s3", b"").unwrap();
+    assert_eq!(st_dirty, 404);
+
+    s3.state.fail_put.store(false, Ordering::SeqCst);
+    let (st_ok, body_ok) = http_call_opt(
+        rebooted[0].app_addr(),
+        "PUT",
+        "/kv/glommio-durable-s3?durable=s3",
+        b"survived-glommio-disk-loss",
+    )
+    .unwrap();
+    assert_eq!(st_ok, 200);
+    let put_meta: serde_json::Value = serde_json::from_slice(&body_ok).unwrap();
+    let owner_node = put_meta["node"].as_u64().unwrap() as u32;
+    let owner_idx = (owner_node - 1) as usize;
+    let survivor_idx = (0..3).find(|&i| i != owner_idx).unwrap();
+
+    let doomed = rebooted.remove(owner_idx);
+    doomed.shutdown();
+    let _ = std::fs::remove_dir_all(&dirs[owner_idx]);
+    let surv_idx = if survivor_idx > owner_idx {
+        survivor_idx - 1
+    } else {
+        survivor_idx
+    };
+
+    let mut recovered = false;
+    for _ in 0..80 {
+        if let Some((200, body)) = http_call_opt(
+            rebooted[surv_idx].app_addr(),
+            "GET",
+            "/kv/glommio-durable-s3",
+            b"",
+        ) {
+            assert_eq!(body, b"survived-glommio-disk-loss");
+            recovered = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    assert!(
+        recovered,
+        "?durable=s3 write MUST survive permanent Glommio node + WAL directory destruction!"
+    );
+
+    // 4. Bounded S3 snapshot GC + io_uring WAL compaction:
+    for round in 0..10u32 {
+        let (st, _) = http_call_opt(
+            rebooted[surv_idx].app_addr(),
+            "PUT",
+            "/kv/glommio-gc-key?durable=s3",
+            format!("gc-round-{round}").as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(st, 200);
+    }
+    for _ in 0..30 {
+        if s3.state.deleted_objects.load(Ordering::SeqCst) > 0 {
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        s3.state.deleted_objects.load(Ordering::SeqCst) >= 5,
+        "S3 snapshot GC must prune obsolete snapshots (deleted={})",
+        s3.state.deleted_objects.load(Ordering::SeqCst)
+    );
+
+    kv_hist
+        .check()
+        .expect("live Glommio io_uring RPO=0 history must linearize");
 
     for h in rebooted {
         h.shutdown();

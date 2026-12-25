@@ -18,7 +18,7 @@ extern crate alloc;
 #[cfg(test)]
 extern crate std;
 
-use alloc::{collections::BTreeMap, format, string::String, vec::Vec};
+use alloc::{collections::BTreeMap, string::String, vec::Vec};
 
 use cluster_core::{
     AppContext, AppOutcome, AppRequest, AppResponse, KeyRoute, MetalApp, PartitionState,
@@ -26,6 +26,7 @@ use cluster_core::{
 use serde::Serialize;
 
 const TICKER_SNAP_MAGIC: [u8; 4] = *b"TKR1";
+const TICKER_WAL_OP_SET_QUOTE: u8 = 1;
 
 /// Default Top-10 market symbols and seed prices (in US cents).
 pub const TOP_TEN_SYMBOLS: [(&str, u64); 10] = [
@@ -77,6 +78,23 @@ impl StockQuote {
 pub struct TickerPartition {
     /// Quotes owned by this virtual tablet, keyed by uppercase symbol.
     pub quotes: BTreeMap<String, StockQuote>,
+}
+
+impl TickerPartition {
+    /// Encodes a binary-safe length-prefixed `SetQuote` WAL record for `RPO = 0` recovery.
+    #[must_use]
+    pub fn encode_wal_set_quote(sym: &str, q: StockQuote) -> Vec<u8> {
+        let sb = sym.as_bytes();
+        let mut out = Vec::with_capacity(1 + 2 + sb.len() + 28);
+        out.push(TICKER_WAL_OP_SET_QUOTE);
+        out.extend_from_slice(&(sb.len().min(u16::MAX as usize) as u16).to_le_bytes());
+        out.extend_from_slice(sb);
+        out.extend_from_slice(&q.price_cents.to_le_bytes());
+        out.extend_from_slice(&q.volume.to_le_bytes());
+        out.extend_from_slice(&q.trades.to_le_bytes());
+        out.extend_from_slice(&q.last_delta_bps.to_le_bytes());
+        out
+    }
 }
 
 impl PartitionState for TickerPartition {
@@ -134,6 +152,33 @@ impl PartitionState for TickerPartition {
             );
         }
         Ok(Self { quotes })
+    }
+
+    fn apply_wal_record(&mut self, payload: &[u8]) -> Result<(), &'static str> {
+        if payload.len() < 3 || payload[0] != TICKER_WAL_OP_SET_QUOTE {
+            return Err("invalid ticker WAL record");
+        }
+        let slen = usize::from(u16::from_le_bytes([payload[1], payload[2]]));
+        if slen == 0 || slen > 32 || 3 + slen + 28 != payload.len() {
+            return Err("invalid ticker WAL quote slice");
+        }
+        let sym = core::str::from_utf8(&payload[3..3 + slen]).map_err(|_| "non-UTF-8 symbol")?;
+        let pos = 3 + slen;
+        let price_cents = u64::from_le_bytes(payload[pos..pos + 8].try_into().map_err(|_| "p")?);
+        let volume = u64::from_le_bytes(payload[pos + 8..pos + 16].try_into().map_err(|_| "v")?);
+        let trades = u64::from_le_bytes(payload[pos + 16..pos + 24].try_into().map_err(|_| "t")?);
+        let last_delta_bps =
+            i32::from_le_bytes(payload[pos + 24..pos + 28].try_into().map_err(|_| "d")?);
+        self.quotes.insert(
+            String::from(sym),
+            StockQuote {
+                price_cents,
+                volume,
+                trades,
+                last_delta_bps,
+            },
+        );
+        Ok(())
     }
 
     fn item_count(&self) -> u64 {
@@ -303,24 +348,53 @@ impl MetalApp for TickerApp {
             let delta_bps = self.next_delta_bps(ctx.now_ns() ^ (sym.len() as u64));
             return match ctx.route_key(sym) {
                 KeyRoute::Local(mut part) => {
+                    let durable_s3 = req
+                        .raw_path
+                        .split_once('?')
+                        .is_some_and(|(_, qs)| qs.split('&').any(|p| p == "durable=s3"));
                     let tid = part.tablet_id();
                     let epoch = part.epoch();
-                    let wal = format!("TRADE:{sym}:{delta_bps}").into_bytes();
-                    let (_, updated) = part.mutate(Some(wal), |p| {
-                        let q = p
-                            .quotes
-                            .entry(String::from(sym))
-                            .or_insert_with(|| StockQuote::seed_for(sym));
-                        let change = (q.price_cents as i64 * i64::from(delta_bps)) / 10_000;
-                        q.price_cents = (q.price_cents as i64 + change).max(100) as u64;
-                        q.volume = q.volume.saturating_add(100);
-                        q.trades = q.trades.saturating_add(1);
-                        q.last_delta_bps = delta_bps;
-                        *q
-                    });
-                    AppOutcome::Respond(AppResponse::ok_json(Self::quote_json(
+                    let mut updated = part
+                        .state()
+                        .and_then(|p| p.quotes.get(sym).copied())
+                        .unwrap_or_else(|| StockQuote::seed_for(sym));
+                    let change = (updated.price_cents as i64 * i64::from(delta_bps)) / 10_000;
+                    updated.price_cents = (updated.price_cents as i64 + change).max(100) as u64;
+                    updated.volume = updated.volume.saturating_add(100);
+                    updated.trades = updated.trades.saturating_add(1);
+                    updated.last_delta_bps = delta_bps;
+                    let wal = TickerPartition::encode_wal_set_quote(sym, updated);
+                    let resp = AppResponse::ok_json(Self::quote_json(
                         sym, updated, node_id, &az, tid, epoch,
-                    )))
+                    ));
+                    if durable_s3 {
+                        match part.stage_durable_s3_write(wal) {
+                            Ok((durable_write_id, lsn)) => AppOutcome::DeferDurableS3 {
+                                durable_write_id,
+                                tablet_id: tid,
+                                epoch,
+                                lsn,
+                                response: resp,
+                            },
+                            Err(err) => AppOutcome::Respond(AppResponse::error_json(
+                                "503 Service Unavailable",
+                                err,
+                            )),
+                        }
+                    } else {
+                        match part.stage_wal_write(wal) {
+                            Ok(lsn) => AppOutcome::PersistThenRespond {
+                                tablet_id: tid,
+                                epoch,
+                                lsn,
+                                response: resp,
+                            },
+                            Err(err) => AppOutcome::Respond(AppResponse::error_json(
+                                "503 Service Unavailable",
+                                err,
+                            )),
+                        }
+                    }
                 }
                 KeyRoute::Remote {
                     tablet_id,
@@ -459,6 +533,7 @@ mod tests {
 
     #[test]
     fn ticker_app_runs_unchanged_on_single_node_and_survives_three_node_failover() {
+        use alloc::format;
         // 1. Standalone 1-node mode (zero seeds, zero S3 config).
         let mut solo = SimAppCluster::<TickerApp>::single_node();
         let solo_id = solo.leader_id().expect("standalone leader");
@@ -468,6 +543,22 @@ mod tests {
         let t = solo.http(solo_id, "POST", "/api/trade/NVDA", &[]);
         assert_eq!(t.status, "200 OK");
         assert!(core::str::from_utf8(&t.body).unwrap().contains("\"trades\":1"));
+        // Crash & restart standalone node with ZERO S3 configured -> RPO=0 WAL replay!
+        solo.crash_node(solo_id);
+        assert!(solo.restart_node(solo_id, true));
+        for _ in 0..80 {
+            solo.step(20);
+            if solo.leader_id().is_some() {
+                break;
+            }
+        }
+        let after_crash = solo.http(solo_id, "GET", "/api/quote/NVDA", &[]);
+        assert_eq!(after_crash.status, "200 OK");
+        assert!(
+            core::str::from_utf8(&after_crash.body).unwrap().contains("\"trades\":1"),
+            "standalone TickerApp trade must survive crash via tablet WAL replay: {}",
+            core::str::from_utf8(&after_crash.body).unwrap()
+        );
 
         // 2. Same app unchanged on a 3-node cluster: send ALL 10 symbol trades to node-1
         // (proving transparent cross-node forwarding), checkpoint to S3, kill node-2,

@@ -62,13 +62,13 @@ use glommio_cluster_inspect::NvmeInspect;
 pub use cluster_core::{
     AppContext, AppOutcome, AppRequest, AppResponse, BootTransportMode, BootstrapStepOutcome,
     ClusterAction, ClusterBootConfig, ClusterEngine, ClusterPolicy, ClusterProfile, ControlChannel,
-    ControlEnvelope, DiscoveryObject, DiscoveryObjectStore, DiscoveryStoreError, KeyRoute, KvApp,
-    KvPartition, LocalShardEngine, MembershipManifestEntry, MetalApp, NodeRuntimeInfo,
-    PartitionHandle, PartitionState, PartitionedApp, S3DiscoveryConfig, S3DiscoveryOrchestrator,
-    SeedPeer, ShardEffect, ShardTopologySnapshot, SimAppCluster, decode_bootstrap_record,
-    decode_membership_entry, encode_bootstrap_record, encode_membership_entry,
-    filter_live_seed_peers, hydrate_latest_snapshot, membership_object_key,
-    select_bootstrap_voters,
+    ControlEnvelope, DiscoveryObject, DiscoveryObjectStore, DiscoveryStoreError,
+    DurableS3Completion, KeyRoute, KvApp, KvPartition, LocalShardEngine, MembershipManifestEntry,
+    MetalApp, NodeRuntimeInfo, PartitionHandle, PartitionState, PartitionedApp, S3DiscoveryConfig,
+    S3DiscoveryOrchestrator, SeedPeer, ShardEffect, ShardTopologySnapshot, SimAppCluster,
+    TabletWalRecord, decode_bootstrap_record, decode_membership_entry, encode_bootstrap_record,
+    encode_membership_entry, filter_live_seed_peers, gc_obsolete_snapshots,
+    hydrate_latest_snapshot, membership_object_key, select_bootstrap_voters,
 };
 pub use glommio_metal_drivers::IoTopologyPolicy;
 use glommio_metal_drivers::{
@@ -219,6 +219,11 @@ enum S3Job {
         tablet_id: u32,
         prefix: String,
     },
+    GcSnapshots {
+        prefix: String,
+        confirmed_key: String,
+        retain_count: usize,
+    },
     DiscoveryRefresh {
         orch: S3DiscoveryOrchestrator,
         now_unix_secs: u64,
@@ -248,7 +253,14 @@ enum S3Done {
         ok: bool,
         error: Option<String>,
     },
+    GcDone,
     DiscoveredSeeds(Vec<SeedPeer>),
+}
+
+struct PendingMetalDurableS3 {
+    reply_core: usize,
+    token: glommio_metal_net::HttpDeferredToken,
+    response: AppResponse,
 }
 
 struct ClusterShared {
@@ -287,7 +299,8 @@ async fn ap_entry_main<A: MetalApp>(ctx: ShardContext, shared: Arc<ClusterShared
         .take()
         .expect("exclusive AP done_rx");
     let wal_dev = shared.ap_wal_devs.get(ap_slot).and_then(|c| c.take());
-    let mut wal = ClusterWalStore::open_worker_slice(wal_dev, shard_id, shared.total_wal_slices);
+    let (mut wal, mut ap_slice_wal_records) =
+        ClusterWalStore::open_worker_slice(wal_dev, shard_id, shared.total_wal_slices);
     let mut stack = net_spec.into_stack();
 
     let mut staged_msg: Option<ShardMsg> = None;
@@ -296,11 +309,16 @@ async fn ap_entry_main<A: MetalApp>(ctx: ShardContext, shared: Arc<ClusterShared
     // Phase A: Immediately poll this core's hardware RSS NIC queue so any DHCPv4,
     // IMDSv2, S3, or SWIM/Raft frames hashed onto this queue are steered to Core 0
     // while Core 0 completes DHCPv4 + IMDSv2 bootstrap.
-    let (cfg, initial_topo, app_tls) = loop {
+    let (cfg, initial_topo, app_tls, core0_forwarded_wal) = loop {
         let polled = stack.poll_ingress();
         let (_, flush_changed) = stack.flush_egress();
-        type ApInitTriple = (Box<ClusterBootConfig>, Arc<ShardTopologySnapshot>, AppTlsServerCfg);
-        let mut init_payload: Option<ApInitTriple> = None;
+        type ApInitQuad = (
+            Box<ClusterBootConfig>,
+            Arc<ShardTopologySnapshot>,
+            AppTlsServerCfg,
+            Vec<TabletWalRecord>,
+        );
+        let mut init_payload: Option<ApInitQuad> = None;
         let mut stop = false;
         while let Some(msg) = staged_msg.take().or_else(|| shard_rx.try_recv().ok()) {
             match msg {
@@ -308,8 +326,9 @@ async fn ap_entry_main<A: MetalApp>(ctx: ShardContext, shared: Arc<ClusterShared
                     cfg,
                     initial_topo,
                     app_tls,
+                    recovered_wal,
                 } => {
-                    init_payload = Some((cfg, initial_topo, app_tls));
+                    init_payload = Some((cfg, initial_topo, app_tls, recovered_wal));
                     break;
                 }
                 ShardMsg::Stop => {
@@ -323,8 +342,8 @@ async fn ap_entry_main<A: MetalApp>(ctx: ShardContext, shared: Arc<ClusterShared
             publish_core_stats(&shared, shard_id, &stack, &wal, 0, 0, 0);
             return;
         }
-        if let Some(triple) = init_payload {
-            break triple;
+        if let Some(quad) = init_payload {
+            break quad;
         }
         if stack.has_rx_pending() || polled.socket_changed || flush_changed || !shard_rx.is_empty()
         {
@@ -344,10 +363,26 @@ async fn ap_entry_main<A: MetalApp>(ctx: ShardContext, shared: Arc<ClusterShared
     };
 
     // Phase B: Materialize per-core LocalShardEngine<A::Partition>, A::default(),
-    // App HTTP/HTTPS (:8080 / optional TLS :8443) listener, and cached Admin HTTP (:9644) listener.
+    // replay recovered NVMe WAL records, and bind App/Admin HTTP listeners.
     let mut app = A::default();
     let mut shard: LocalShardEngine<A::Partition> =
         LocalShardEngine::new(shard_id, shared.local_shards, (*initial_topo).clone());
+    ap_slice_wal_records.extend(core0_forwarded_wal);
+    if !ap_slice_wal_records.is_empty() {
+        let replayed = shard.load_recovered_tablet_wal(ap_slice_wal_records);
+        if replayed > 0 {
+            for (tid, data) in shard.store().iter() {
+                if data.dirty {
+                    let _ = shared.core0_cmd_tx.try_send(Core0Cmd::TabletMeta {
+                        tablet_id: tid,
+                        lsn: data.lsn,
+                        dirty: true,
+                        item_count: data.state.item_count(),
+                    });
+                }
+            }
+        }
+    }
     let (mut app_server, mut admin_server) = rss::build_http_and_admin_servers(
         stack.sockets_mut(),
         cfg.app_port,
@@ -364,6 +399,7 @@ async fn ap_entry_main<A: MetalApp>(ctx: ShardContext, shared: Arc<ClusterShared
     let mut last_stats_ms: u64 = 0;
     let mut pending_effects: Vec<ShardEffect> = Vec::with_capacity(32);
     let mut meta_coalesce: BTreeMap<u32, (u64, bool, u64)> = BTreeMap::new();
+    let mut ap_pending_durable: BTreeMap<u64, PendingMetalDurableS3> = BTreeMap::new();
 
     loop {
         let rx_before = stack.rx_packets();
@@ -415,9 +451,9 @@ async fn ap_entry_main<A: MetalApp>(ctx: ShardContext, shared: Arc<ClusterShared
                         no_forward,
                     };
                     let (outcome, effs) = shard.dispatch_http(&mut app, &app_req, now().as_nanos());
-                    pending_effects.extend(effs);
                     match outcome {
                         AppOutcome::Respond(resp) => {
+                            pending_effects.extend(effs);
                             if let Some(rtx) = shared.reply_txs.get(reply_core) {
                                 let _ = rtx.try_send(ForwardDone {
                                     token,
@@ -427,7 +463,103 @@ async fn ap_entry_main<A: MetalApp>(ctx: ShardContext, shared: Arc<ClusterShared
                                 });
                             }
                         }
+                        AppOutcome::PersistThenRespond {
+                            tablet_id,
+                            epoch,
+                            lsn,
+                            response,
+                        } => {
+                            let mut wal_payload = None;
+                            for eff in effs {
+                                match eff {
+                                    ShardEffect::PersistTabletWal { payload, .. } => {
+                                        wal_payload = Some(payload);
+                                    }
+                                    other => pending_effects.push(other),
+                                }
+                            }
+                            if wal.has_local_disk() {
+                                let ok = wal_payload.as_deref().is_none_or(|p| {
+                                    wal.persist_tablet_wal(tablet_id, epoch, lsn, p, now().as_nanos())
+                                });
+                                let resp = if !ok {
+                                    shard.abort_staged_write(tablet_id, lsn, false);
+                                    AppResponse::error_json(
+                                        "503 Service Unavailable",
+                                        "wal_persist_failed",
+                                    )
+                                } else {
+                                    match shard.commit_staged_write(
+                                        tablet_id,
+                                        epoch,
+                                        lsn,
+                                        now().as_nanos(),
+                                    ) {
+                                        Ok(items) => {
+                                            pending_effects.push(ShardEffect::ReportTabletMeta {
+                                                tablet_id,
+                                                lsn,
+                                                dirty: true,
+                                                item_count: items,
+                                            });
+                                            response
+                                        }
+                                        Err(err) => AppResponse::error_json(
+                                            "503 Service Unavailable",
+                                            err,
+                                        ),
+                                    }
+                                };
+                                if let Some(rtx) = shared.reply_txs.get(reply_core) {
+                                    let _ = rtx.try_send(ForwardDone {
+                                        token,
+                                        status: resp.status,
+                                        content_type: resp.content_type,
+                                        body: resp.body,
+                                    });
+                                }
+                            } else if shared
+                                .core0_cmd_tx
+                                .try_send(Core0Cmd::FallbackWalWrite {
+                                    reply_core,
+                                    owner_core: shard_id,
+                                    token,
+                                    tablet_id,
+                                    epoch,
+                                    lsn,
+                                    payload: wal_payload.unwrap_or_default(),
+                                    response,
+                                })
+                                .is_err()
+                            {
+                                shard.abort_staged_write(tablet_id, lsn, false);
+                                if let Some(rtx) = shared.reply_txs.get(reply_core) {
+                                    let _ = rtx.try_send(ForwardDone {
+                                        token,
+                                        status: "503 Service Unavailable",
+                                        content_type: "application/json",
+                                        body: b"{\"error\":\"wal_queue_full\"}\n".to_vec(),
+                                    });
+                                }
+                            }
+                        }
+                        AppOutcome::DeferDurableS3 {
+                            durable_write_id,
+                            response,
+                            ..
+                        } => {
+                            ap_pending_durable.insert(
+                                durable_write_id,
+                                PendingMetalDurableS3 {
+                                    reply_core,
+                                    token,
+                                    response,
+                                },
+                            );
+                            pending_effects.extend(effs);
+                        }
                         AppOutcome::Forward { owner_http_addr, .. } => {
+                            pending_effects.extend(effs);
                             forwarded_remote = forwarded_remote.saturating_add(1);
                             let _ = shared.core0_cmd_tx.try_send(Core0Cmd::RemoteForward {
                                 reply_core,
@@ -439,6 +571,7 @@ async fn ap_entry_main<A: MetalApp>(ctx: ShardContext, shared: Arc<ClusterShared
                             });
                         }
                         AppOutcome::ForwardLocalCore { .. } => {
+                            pending_effects.extend(effs);
                             if let Some(rtx) = shared.reply_txs.get(reply_core) {
                                 let _ = rtx.try_send(ForwardDone {
                                     token,
@@ -448,6 +581,116 @@ async fn ap_entry_main<A: MetalApp>(ctx: ShardContext, shared: Arc<ClusterShared
                                 });
                             }
                         }
+                    }
+                }
+                ShardMsg::FallbackWalComplete {
+                    reply_core,
+                    token,
+                    tablet_id,
+                    epoch,
+                    lsn,
+                    ok,
+                    response,
+                } => {
+                    let resp = if !ok {
+                        shard.abort_staged_write(tablet_id, lsn, false);
+                        AppResponse::error_json("503 Service Unavailable", "wal_persist_failed")
+                    } else {
+                        match shard.commit_staged_write(tablet_id, epoch, lsn, now().as_nanos()) {
+                            Ok(items) => {
+                                pending_effects.push(ShardEffect::ReportTabletMeta {
+                                    tablet_id,
+                                    lsn,
+                                    dirty: true,
+                                    item_count: items,
+                                });
+                                response
+                            }
+                            Err(err) => AppResponse::error_json("503 Service Unavailable", err),
+                        }
+                    };
+                    if let Some(rtx) = shared.reply_txs.get(reply_core) {
+                        let _ = rtx.try_send(ForwardDone {
+                            token,
+                            status: resp.status,
+                            content_type: resp.content_type,
+                            body: resp.body,
+                        });
+                    }
+                }
+                ShardMsg::DurableS3Complete {
+                    durable_write_id,
+                    tablet_id,
+                    epoch,
+                    lsn,
+                    key,
+                    etag,
+                    ok,
+                    error,
+                    fallback_wal_ok,
+                } => {
+                    let pending = ap_pending_durable.remove(&durable_write_id);
+                    let resp = if !ok {
+                        shard.abort_staged_write(tablet_id, lsn, false);
+                        let msg = error.as_deref().unwrap_or("s3_durable_write_failed");
+                        AppResponse::error_json("503 Service Unavailable", msg)
+                    } else {
+                        let wal_ok = if let Some(fb) = fallback_wal_ok {
+                            fb
+                        } else if wal.has_local_disk() {
+                            shard
+                                .staged_wal_payload(tablet_id, epoch, lsn)
+                                .is_none_or(|p| {
+                                    wal.persist_tablet_wal(
+                                        tablet_id,
+                                        epoch,
+                                        lsn,
+                                        &p,
+                                        now().as_nanos(),
+                                    )
+                                })
+                        } else {
+                            true
+                        };
+                        if !wal_ok {
+                            shard.abort_staged_write(tablet_id, lsn, false);
+                            AppResponse::error_json("503 Service Unavailable", "wal_persist_failed")
+                        } else {
+                            match shard.commit_staged_durable_s3(
+                                tablet_id,
+                                epoch,
+                                lsn,
+                                key,
+                                etag,
+                                now().as_nanos(),
+                            ) {
+                                Ok(items) => {
+                                    pending_effects.push(ShardEffect::ReportTabletMeta {
+                                        tablet_id,
+                                        lsn,
+                                        dirty: false,
+                                        item_count: items,
+                                    });
+                                    pending.as_ref().map_or_else(
+                                        || AppResponse::ok_json(b"{\"ok\":true}".to_vec()),
+                                        |p| p.response.clone(),
+                                    )
+                                }
+                                Err(err) => {
+                                    AppResponse::error_json("503 Service Unavailable", err)
+                                }
+                            }
+                        }
+                    };
+                    if let Some(p) = pending
+                        && let Some(rtx) = shared.reply_txs.get(p.reply_core)
+                    {
+                        let _ = rtx.try_send(ForwardDone {
+                            token: p.token,
+                            status: resp.status,
+                            content_type: resp.content_type,
+                            body: resp.body,
+                        });
                     }
                 }
                 ShardMsg::RequestSnapshot {
@@ -483,7 +726,7 @@ async fn ap_entry_main<A: MetalApp>(ctx: ShardContext, shared: Arc<ClusterShared
                         let _ = shared.core0_cmd_tx.try_send(Core0Cmd::TabletMeta {
                             tablet_id,
                             lsn,
-                            dirty: false,
+                            dirty: shard.is_tablet_dirty(tablet_id),
                             item_count: items,
                         });
                     }
@@ -497,6 +740,18 @@ async fn ap_entry_main<A: MetalApp>(ctx: ShardContext, shared: Arc<ClusterShared
                     shard.mark_checkpointed(tablet_id, lsn, s3_key, s3_etag, now_ns);
                 }
                 ShardMsg::DropTablet { tablet_id } => {
+                    if let Some(id) = shard.staged_durable_write_id(tablet_id)
+                        && let Some(p) = ap_pending_durable.remove(&id)
+                        && let Some(rtx) = shared.reply_txs.get(p.reply_core)
+                    {
+                        let resp = AppResponse::error_json("503 Service Unavailable", "tablet_dropped");
+                        let _ = rtx.try_send(ForwardDone {
+                            token: p.token,
+                            status: resp.status,
+                            content_type: resp.content_type,
+                            body: resp.body,
+                        });
+                    }
                     shard.drop_tablet(tablet_id);
                 }
                 ShardMsg::Stop => {
@@ -560,9 +815,9 @@ async fn ap_entry_main<A: MetalApp>(ctx: ShardContext, shared: Arc<ClusterShared
                     req.body,
                 );
                 let (outcome, effs) = shard.dispatch_http(&mut app, &app_req, now().as_nanos());
-                pending_effects.extend(effs);
                 match outcome {
                     AppOutcome::Respond(resp) => {
+                        pending_effects.extend(effs);
                         responder.respond(
                             resp.status,
                             resp.content_type,
@@ -570,7 +825,104 @@ async fn ap_entry_main<A: MetalApp>(ctx: ShardContext, shared: Arc<ClusterShared
                             req.keep_alive,
                         );
                     }
+                    AppOutcome::PersistThenRespond {
+                        tablet_id,
+                        epoch,
+                        lsn,
+                        response,
+                    } => {
+                        let mut wal_payload = None;
+                        for eff in effs {
+                            match eff {
+                                ShardEffect::PersistTabletWal { payload, .. } => {
+                                    wal_payload = Some(payload);
+                                }
+                                other => pending_effects.push(other),
+                            }
+                        }
+                        if wal.has_local_disk() {
+                            let ok = wal_payload.as_deref().is_none_or(|p| {
+                                wal.persist_tablet_wal(tablet_id, epoch, lsn, p, now().as_nanos())
+                            });
+                            let resp = if !ok {
+                                shard.abort_staged_write(tablet_id, lsn, false);
+                                AppResponse::error_json(
+                                    "503 Service Unavailable",
+                                    "wal_persist_failed",
+                                )
+                            } else {
+                                match shard.commit_staged_write(
+                                    tablet_id,
+                                    epoch,
+                                    lsn,
+                                    now().as_nanos(),
+                                ) {
+                                    Ok(items) => {
+                                        pending_effects.push(ShardEffect::ReportTabletMeta {
+                                            tablet_id,
+                                            lsn,
+                                            dirty: true,
+                                            item_count: items,
+                                        });
+                                        response
+                                    }
+                                    Err(err) => {
+                                        AppResponse::error_json("503 Service Unavailable", err)
+                                    }
+                                }
+                            };
+                            responder.respond(
+                                resp.status,
+                                resp.content_type,
+                                &resp.body,
+                                req.keep_alive,
+                            );
+                        } else {
+                            let token = responder.defer(req.keep_alive);
+                            if shared
+                                .core0_cmd_tx
+                                .try_send(Core0Cmd::FallbackWalWrite {
+                                    reply_core: shard_id,
+                                    owner_core: shard_id,
+                                    token,
+                                    tablet_id,
+                                    epoch,
+                                    lsn,
+                                    payload: wal_payload.unwrap_or_default(),
+                                    response,
+                                })
+                                .is_err()
+                            {
+                                shard.abort_staged_write(tablet_id, lsn, false);
+                                if let Some(rtx) = shared.reply_txs.get(shard_id) {
+                                    let _ = rtx.try_send(ForwardDone {
+                                        token,
+                                        status: "503 Service Unavailable",
+                                        content_type: "application/json",
+                                        body: b"{\"error\":\"wal_queue_full\"}\n".to_vec(),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    AppOutcome::DeferDurableS3 {
+                        durable_write_id,
+                        response,
+                        ..
+                    } => {
+                        let token = responder.defer(req.keep_alive);
+                        ap_pending_durable.insert(
+                            durable_write_id,
+                            PendingMetalDurableS3 {
+                                reply_core: shard_id,
+                                token,
+                                response,
+                            },
+                        );
+                        pending_effects.extend(effs);
+                    }
                     AppOutcome::ForwardLocalCore { target_core, .. } => {
+                        pending_effects.extend(effs);
                         forwarded_local = forwarded_local.saturating_add(1);
                         let token = responder.defer(req.keep_alive);
                         if let Some(tx) = shared.shard_txs.get(target_core) {
@@ -587,6 +939,7 @@ async fn ap_entry_main<A: MetalApp>(ctx: ShardContext, shared: Arc<ClusterShared
                         }
                     }
                     AppOutcome::Forward { owner_http_addr, .. } => {
+                        pending_effects.extend(effs);
                         forwarded_remote = forwarded_remote.saturating_add(1);
                         let token = responder.defer(req.keep_alive);
                         let _ = shared.core0_cmd_tx.try_send(Core0Cmd::RemoteForward {
@@ -636,17 +989,49 @@ async fn ap_entry_main<A: MetalApp>(ctx: ShardContext, shared: Arc<ClusterShared
                 match eff {
                     ShardEffect::PersistTabletWal {
                         tablet_id,
+                        epoch,
                         lsn,
                         payload,
                     } => {
                         if wal.has_local_disk() {
-                            wal.persist_tablet_wal(tablet_id, lsn, &payload, eff_ns);
-                        } else {
-                            let _ = shared.core0_cmd_tx.try_send(Core0Cmd::FallbackWalWrite {
+                            wal.persist_tablet_wal(tablet_id, epoch, lsn, &payload, eff_ns);
+                        }
+                    }
+                    ShardEffect::DurableS3Put {
+                        durable_write_id,
+                        tablet_id,
+                        epoch,
+                        lsn,
+                        key,
+                        bytes,
+                        wal_payload,
+                    } => {
+                        if shared
+                            .core0_cmd_tx
+                            .try_send(Core0Cmd::DurableS3Put {
+                                owner_core: shard_id,
+                                durable_write_id,
                                 tablet_id,
+                                epoch,
                                 lsn,
-                                payload,
-                            });
+                                key,
+                                bytes,
+                                wal_payload,
+                                needs_fallback_wal: !wal.has_local_disk(),
+                            })
+                            .is_err()
+                        {
+                            shard.abort_staged_write(tablet_id, lsn, false);
+                            if let Some(pending) = ap_pending_durable.remove(&durable_write_id)
+                                && let Some(rtx) = shared.reply_txs.get(pending.reply_core)
+                            {
+                                let _ = rtx.try_send(ForwardDone {
+                                    token: pending.token,
+                                    status: "503 Service Unavailable",
+                                    content_type: "application/json",
+                                    body: b"{\"error\":\"s3_queue_full\"}\n".to_vec(),
+                                });
+                            }
                         }
                     }
                     ShardEffect::ReportTabletMeta {
@@ -1041,6 +1426,14 @@ async fn s3_worker_task(
                 };
                 let _ = done_tx.try_send(done);
             }
+            S3Job::GcSnapshots {
+                prefix,
+                confirmed_key,
+                retain_count,
+            } => {
+                let _ = gc_obsolete_snapshots(&store, &prefix, &confirmed_key, retain_count).await;
+                let _ = done_tx.try_send(S3Done::GcDone);
+            }
             S3Job::Hydrate { tablet_id, prefix } => {
                 let t0_ns = now().as_nanos();
                 let res = hydrate_latest_snapshot(&store, &prefix).await;
@@ -1257,14 +1650,15 @@ pub unsafe fn run_uefi_app<A: MetalApp>(
             rec.message()
         );
     }
-    let (mut wal, recovered_raft) =
+    let (mut wal, recovered_raft, recovered_tablet_records) =
         ClusterWalStore::open_primary_and_recover(block_dev, total_wal_slices);
     let _ = writeln!(
         serial,
-        "[{tag}] WAL={} slices={total_wal_slices} recovered_frames={} recovered_raft={}",
+        "[{tag}] WAL={} slices={total_wal_slices} recovered_frames={} recovered_raft={} recovered_tablet_wal={}",
         wal.label,
         wal.recovered_frames,
-        recovered_raft.is_some()
+        recovered_raft.is_some(),
+        recovered_tablet_records.len()
     );
 
     // Wire cross-core channels for Core 0 + AP RSS workers + any extra idle APs.
@@ -1514,6 +1908,21 @@ pub unsafe fn run_uefi_app<A: MetalApp>(
             )
             .with_local_shards(local_shards);
 
+            let mut core0_wal_recs = Vec::new();
+            let mut ap_wal_recs: Vec<Vec<TabletWalRecord>> =
+                (0..local_shards).map(|_| Vec::new()).collect();
+            for rec in recovered_tablet_records {
+                let target_core = engine.core_for_tablet(rec.tablet_id);
+                if target_core == 0 {
+                    core0_wal_recs.push(rec);
+                } else if let Some(slot) = ap_wal_recs.get_mut(target_core) {
+                    slot.push(rec);
+                }
+            }
+            if !core0_wal_recs.is_empty() {
+                let _ = engine.load_recovered_tablet_wal(core0_wal_recs);
+            }
+
             let initial_topo = Arc::new(engine.export_shard_topology());
             let mut last_broadcast_topo_gen = engine.control().topology_gen();
             let mut last_broadcast_quorum_lost = initial_topo.quorum_lost;
@@ -1542,12 +1951,13 @@ pub unsafe fn run_uefi_app<A: MetalApp>(
             );
             refresh_admin_cache(&engine, &init_rt, &bsp_shared.admin_cache);
 
-            for q in 1..local_shards {
+            for (q, recs) in ap_wal_recs.iter_mut().enumerate().take(local_shards).skip(1) {
                 if let Some(tx) = bsp_shared.shard_txs.get(q) {
                     let _ = tx.try_send(ShardMsg::Init {
                         cfg: Box::new(cfg.clone()),
                         initial_topo: Arc::clone(&initial_topo),
                         app_tls: app_tls.clone(),
+                        recovered_wal: core::mem::take(recs),
                     });
                 }
             }
@@ -1579,6 +1989,8 @@ pub unsafe fn run_uefi_app<A: MetalApp>(
             }
 
             let mut pending_actions: Vec<ClusterAction> = Vec::with_capacity(64);
+            let mut core0_pending_durable: BTreeMap<u64, PendingMetalDurableS3> = BTreeMap::new();
+            let mut ap_fallback_wal_flags: BTreeMap<u64, bool> = BTreeMap::new();
             let mut staged_shard: Option<ShardMsg> = None;
             let mut staged_done: Option<ForwardDone> = None;
             let mut staged_cmd: Option<Core0Cmd> = None;
@@ -1716,11 +2128,60 @@ pub unsafe fn run_uefi_app<A: MetalApp>(
                             });
                         }
                         Core0Cmd::FallbackWalWrite {
+                            reply_core,
+                            owner_core,
+                            token,
                             tablet_id,
+                            epoch,
                             lsn,
                             payload,
+                            response,
                         } => {
-                            wal.persist_tablet_wal(tablet_id, lsn, &payload, now().as_nanos());
+                            let ok = if wal.has_local_disk() {
+                                wal.persist_tablet_wal(
+                                    tablet_id,
+                                    epoch,
+                                    lsn,
+                                    &payload,
+                                    now().as_nanos(),
+                                )
+                            } else {
+                                true
+                            };
+                            if let Some(stx) = bsp_shared.shard_txs.get(owner_core) {
+                                let _ = stx.try_send(ShardMsg::FallbackWalComplete {
+                                    reply_core,
+                                    token,
+                                    tablet_id,
+                                    epoch,
+                                    lsn,
+                                    ok,
+                                    response,
+                                });
+                            }
+                        }
+                        Core0Cmd::DurableS3Put {
+                            owner_core,
+                            durable_write_id,
+                            tablet_id,
+                            epoch,
+                            lsn,
+                            key,
+                            bytes,
+                            wal_payload,
+                            needs_fallback_wal,
+                        } => {
+                            ap_fallback_wal_flags.insert(durable_write_id, needs_fallback_wal);
+                            pending_actions.extend(engine.on_shard_durable_s3_put(
+                                owner_core,
+                                durable_write_id,
+                                tablet_id,
+                                epoch,
+                                lsn,
+                                key,
+                                bytes,
+                                wal_payload,
+                            ));
                         }
                         #[cfg(feature = "qemu-exit")]
                         Core0Cmd::ShutdownRequested => {
@@ -1757,9 +2218,9 @@ pub unsafe fn run_uefi_app<A: MetalApp>(
                         };
                         let (outcome, acts) =
                             engine.dispatch_http(&mut app, &app_req, now().as_nanos());
-                        pending_actions.extend(acts);
                         match outcome {
                             AppOutcome::Respond(resp) => {
+                                pending_actions.extend(acts);
                                 if let Some(rtx) = bsp_shared.reply_txs.get(reply_core) {
                                     let _ = rtx.try_send(ForwardDone {
                                         token,
@@ -1769,7 +2230,48 @@ pub unsafe fn run_uefi_app<A: MetalApp>(
                                     });
                                 }
                             }
+                            AppOutcome::PersistThenRespond {
+                                tablet_id,
+                                epoch,
+                                lsn,
+                                response,
+                            } => {
+                                let resp = complete_core0_persist_then_respond(
+                                    &mut engine,
+                                    &mut wal,
+                                    acts,
+                                    &mut pending_actions,
+                                    tablet_id,
+                                    epoch,
+                                    lsn,
+                                    response,
+                                );
+                                if let Some(rtx) = bsp_shared.reply_txs.get(reply_core) {
+                                    let _ = rtx.try_send(ForwardDone {
+                                        token,
+                                        status: resp.status,
+                                        content_type: resp.content_type,
+                                        body: resp.body,
+                                    });
+                                }
+                            }
+                            AppOutcome::DeferDurableS3 {
+                                durable_write_id,
+                                response,
+                                ..
+                            } => {
+                                core0_pending_durable.insert(
+                                    durable_write_id,
+                                    PendingMetalDurableS3 {
+                                        reply_core,
+                                        token,
+                                        response,
+                                    },
+                                );
+                                pending_actions.extend(acts);
+                            }
                             AppOutcome::Forward { owner_http_addr, .. } => {
+                                pending_actions.extend(acts);
                                 core0_fwd_remote = core0_fwd_remote.saturating_add(1);
                                 fwd_inflight.set(fwd_inflight.get().saturating_add(1));
                                 let _ = fwd_tx.try_send(ForwardJob::Proxy {
@@ -1782,6 +2284,7 @@ pub unsafe fn run_uefi_app<A: MetalApp>(
                                 });
                             }
                             AppOutcome::ForwardLocalCore { .. } => {
+                                pending_actions.extend(acts);
                                 if let Some(rtx) = bsp_shared.reply_txs.get(reply_core) {
                                     let _ = rtx.try_send(ForwardDone {
                                         token,
@@ -1842,6 +2345,7 @@ pub unsafe fn run_uefi_app<A: MetalApp>(
                                 cur_ns,
                             ));
                         }
+                        S3Done::GcDone => {}
                         S3Done::DiscoveredSeeds(seeds) => {
                             if !seeds.is_empty() {
                                 pending_actions
@@ -1901,6 +2405,9 @@ pub unsafe fn run_uefi_app<A: MetalApp>(
                     &s3_tx,
                     &mut s3_inflight,
                     &bsp_shared.shard_txs,
+                    &bsp_shared.reply_txs,
+                    &mut core0_pending_durable,
+                    &mut ap_fallback_wal_flags,
                     &mut engine,
                     uptime_ms,
                     now().as_nanos() / 1_000,
@@ -2038,9 +2545,9 @@ pub unsafe fn run_uefi_app<A: MetalApp>(
                             );
                             let (outcome, actions) =
                                 engine.dispatch_http(&mut app, &app_req, now().as_nanos());
-                            app_http_actions.extend(actions);
                             match outcome {
                                 AppOutcome::Respond(resp) => {
+                                    app_http_actions.extend(actions);
                                     responder.respond(
                                         resp.status,
                                         resp.content_type,
@@ -2048,7 +2555,47 @@ pub unsafe fn run_uefi_app<A: MetalApp>(
                                         req.keep_alive,
                                     );
                                 }
+                                AppOutcome::PersistThenRespond {
+                                    tablet_id,
+                                    epoch,
+                                    lsn,
+                                    response,
+                                } => {
+                                    let resp = complete_core0_persist_then_respond(
+                                        &mut engine,
+                                        &mut wal,
+                                        actions,
+                                        &mut app_http_actions,
+                                        tablet_id,
+                                        epoch,
+                                        lsn,
+                                        response,
+                                    );
+                                    responder.respond(
+                                        resp.status,
+                                        resp.content_type,
+                                        &resp.body,
+                                        req.keep_alive,
+                                    );
+                                }
+                                AppOutcome::DeferDurableS3 {
+                                    durable_write_id,
+                                    response,
+                                    ..
+                                } => {
+                                    let token = responder.defer(req.keep_alive);
+                                    core0_pending_durable.insert(
+                                        durable_write_id,
+                                        PendingMetalDurableS3 {
+                                            reply_core: 0,
+                                            token,
+                                            response,
+                                        },
+                                    );
+                                    app_http_actions.extend(actions);
+                                }
                                 AppOutcome::ForwardLocalCore { target_core, .. } => {
+                                    app_http_actions.extend(actions);
                                     core0_fwd_local = core0_fwd_local.saturating_add(1);
                                     let token = responder.defer(req.keep_alive);
                                     if let Some(tx) = bsp_shared.shard_txs.get(target_core) {
@@ -2065,6 +2612,7 @@ pub unsafe fn run_uefi_app<A: MetalApp>(
                                     }
                                 }
                                 AppOutcome::Forward { owner_http_addr, .. } => {
+                                    app_http_actions.extend(actions);
                                     core0_fwd_remote = core0_fwd_remote.saturating_add(1);
                                     let token = responder.defer(req.keep_alive);
                                     fwd_inflight.set(fwd_inflight.get().saturating_add(1));
@@ -2127,6 +2675,9 @@ pub unsafe fn run_uefi_app<A: MetalApp>(
                         &s3_tx,
                         &mut s3_inflight,
                         &bsp_shared.shard_txs,
+                        &bsp_shared.reply_txs,
+                        &mut core0_pending_durable,
+                        &mut ap_fallback_wal_flags,
                         &mut engine,
                         flush_ms,
                         now().as_nanos() / 1_000,
@@ -2323,6 +2874,43 @@ fn refresh_admin_cache<P: PartitionState>(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn complete_core0_persist_then_respond<P: PartitionState>(
+    engine: &mut ClusterEngine<P>,
+    wal: &mut ClusterWalStore,
+    actions: Vec<ClusterAction>,
+    remaining: &mut Vec<ClusterAction>,
+    tablet_id: u32,
+    epoch: u64,
+    lsn: u64,
+    response: AppResponse,
+) -> AppResponse {
+    let mut wal_payload = None;
+    for act in actions {
+        match act {
+            ClusterAction::PersistTabletWal { payload, .. } => {
+                wal_payload = Some(payload);
+            }
+            other => remaining.push(other),
+        }
+    }
+    let ok = if wal.has_local_disk() {
+        wal_payload
+            .as_deref()
+            .is_none_or(|p| wal.persist_tablet_wal(tablet_id, epoch, lsn, p, now().as_nanos()))
+    } else {
+        true
+    };
+    if !ok {
+        engine.abort_staged_write(tablet_id, lsn, false);
+        return AppResponse::error_json("503 Service Unavailable", "wal_persist_failed");
+    }
+    match engine.commit_staged_write(tablet_id, epoch, lsn, now().as_nanos()) {
+        Ok(_) => response,
+        Err(err) => AppResponse::error_json("503 Service Unavailable", err),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn dispatch_actions<P: PartitionState>(
     actions: &mut Vec<ClusterAction>,
     transport: &MetalControlTransport,
@@ -2331,11 +2919,14 @@ fn dispatch_actions<P: PartitionState>(
     s3_tx: &MetalSender<S3Job>,
     s3_inflight: &mut usize,
     shard_txs: &[MetalSender<ShardMsg>],
+    reply_txs: &[MetalSender<ForwardDone>],
+    core0_pending_durable: &mut BTreeMap<u64, PendingMetalDurableS3>,
+    ap_fallback_wal_flags: &mut BTreeMap<u64, bool>,
     engine: &mut ClusterEngine<P>,
     now_ms: u64,
     now_us: u64,
 ) {
-    let batch: Vec<ClusterAction> = actions.drain(..).collect();
+    let batch: Vec<ClusterAction> = core::mem::take(actions);
 
     // Pass 1: durably persist Raft & tablet WAL frames BEFORE transmitting any
     // outbound Raft RPCs (Raft Persist-Before-Send durability invariant).
@@ -2351,10 +2942,11 @@ fn dispatch_actions<P: PartitionState>(
             }
             ClusterAction::PersistTabletWal {
                 tablet_id,
+                epoch,
                 lsn,
                 payload,
             } => {
-                let _ = wal.persist_tablet_wal(*tablet_id, *lsn, payload, now().as_nanos());
+                let _ = wal.persist_tablet_wal(*tablet_id, *epoch, *lsn, payload, now().as_nanos());
             }
             _ => {}
         }
@@ -2364,7 +2956,9 @@ fn dispatch_actions<P: PartitionState>(
     let mut deferred_followups: Vec<ClusterAction> = Vec::new();
     for action in batch {
         match action {
-            ClusterAction::PersistRaftState { .. } | ClusterAction::PersistTabletWal { .. } => {}
+            ClusterAction::PersistRaftState { .. }
+            | ClusterAction::PersistTabletWal { .. }
+            | ClusterAction::CompactTabletWal { .. } => {}
             ClusterAction::SendSwimUdp { to, payload } => {
                 let _ = transport.send_nonblocking(
                     ControlEnvelope {
@@ -2487,6 +3081,101 @@ fn dispatch_actions<P: PartitionState>(
                         Some(String::from("S3 client unavailable")),
                         now().as_nanos(),
                     ));
+                }
+            }
+            ClusterAction::S3GcTabletSnapshots {
+                prefix,
+                confirmed_key,
+                retain_count,
+                ..
+            } => {
+                if s3_enabled
+                    && s3_tx
+                        .try_send(S3Job::GcSnapshots {
+                            prefix,
+                            confirmed_key,
+                            retain_count,
+                        })
+                        .is_ok()
+                {
+                    *s3_inflight += 1;
+                }
+            }
+            ClusterAction::CompleteDurableS3Write(done) => {
+                if done.target_core == 0 {
+                    let pending = core0_pending_durable.remove(&done.durable_write_id);
+                    let resp = if !done.ok {
+                        let msg = done.error.as_deref().unwrap_or("s3_durable_write_failed");
+                        AppResponse::error_json("503 Service Unavailable", msg)
+                    } else if wal.has_local_disk()
+                        && !wal.persist_tablet_wal(
+                            done.tablet_id,
+                            done.epoch,
+                            done.lsn,
+                            &done.wal_payload,
+                            now().as_nanos(),
+                        )
+                    {
+                        engine.abort_staged_write(done.tablet_id, done.lsn, false);
+                        AppResponse::error_json("503 Service Unavailable", "wal_persist_failed")
+                    } else {
+                        match engine.commit_staged_durable_s3(
+                            done.tablet_id,
+                            done.epoch,
+                            done.lsn,
+                            done.key,
+                            done.etag,
+                            now().as_nanos(),
+                        ) {
+                            Ok(_) => pending.as_ref().map_or_else(
+                                || AppResponse::ok_json(b"{\"ok\":true}".to_vec()),
+                                |p| p.response.clone(),
+                            ),
+                            Err(err) => AppResponse::error_json("503 Service Unavailable", err),
+                        }
+                    };
+                    if let Some(p) = pending
+                        && let Some(rtx) = reply_txs.get(p.reply_core)
+                    {
+                        let _ = rtx.try_send(ForwardDone {
+                            token: p.token,
+                            status: resp.status,
+                            content_type: resp.content_type,
+                            body: resp.body,
+                        });
+                    }
+                } else {
+                    let needs_fb = ap_fallback_wal_flags
+                        .remove(&done.durable_write_id)
+                        .unwrap_or(false);
+                    let fallback_wal_ok = if done.ok && needs_fb {
+                        Some(if wal.has_local_disk() {
+                            wal.persist_tablet_wal(
+                                done.tablet_id,
+                                done.epoch,
+                                done.lsn,
+                                &done.wal_payload,
+                                now().as_nanos(),
+                            )
+                        } else {
+                            true
+                        })
+                    } else {
+                        None
+                    };
+                    if let Some(stx) = shard_txs.get(done.target_core) {
+                        let _ = stx.try_send(ShardMsg::DurableS3Complete {
+                            durable_write_id: done.durable_write_id,
+                            tablet_id: done.tablet_id,
+                            epoch: done.epoch,
+                            lsn: done.lsn,
+                            key: done.key,
+                            etag: done.etag,
+                            ok: done.ok,
+                            error: done.error,
+                            fallback_wal_ok,
+                        });
+                    }
                 }
             }
             ClusterAction::S3HydrateTablet {

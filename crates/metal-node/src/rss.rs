@@ -13,7 +13,7 @@ use core::{
     time::Duration,
 };
 
-use cluster_core::{ClusterBootConfig, ShardTopologySnapshot};
+use cluster_core::{AppResponse, ClusterBootConfig, ShardTopologySnapshot, TabletWalRecord};
 use glommio_cluster_inspect::{AdminConfig, AdminMode, AdminRoute, PROMETHEUS_CONTENT_TYPE};
 use glommio_metal_net::{
     ConnTimeoutConfig, HttpDeferredToken, HttpResponder, HttpServerConfig, MetalHttpWsServer,
@@ -222,6 +222,7 @@ pub(crate) enum ShardMsg {
         cfg: Box<ClusterBootConfig>,
         initial_topo: Arc<ShardTopologySnapshot>,
         app_tls: AppTlsServerCfg,
+        recovered_wal: Vec<TabletWalRecord>,
     },
     /// Newer Raft-committed topology, leadership, or hydration snapshot.
     UpdateTopology(Arc<ShardTopologySnapshot>),
@@ -261,6 +262,30 @@ pub(crate) enum ShardMsg {
     DropTablet {
         tablet_id: u32,
     },
+    /// Completion of a Core-0 fallback WAL write requested by an AP core
+    /// running over a single-queue block device.
+    FallbackWalComplete {
+        reply_core: usize,
+        token: HttpDeferredToken,
+        tablet_id: u32,
+        epoch: u64,
+        lsn: u64,
+        ok: bool,
+        response: AppResponse,
+    },
+    /// Completion of a synchronous `?durable=s3` write-through PUT executed by
+    /// Core 0's S3 worker for a tablet owned by this AP core.
+    DurableS3Complete {
+        durable_write_id: u64,
+        tablet_id: u32,
+        epoch: u64,
+        lsn: u64,
+        key: String,
+        etag: Option<String>,
+        ok: bool,
+        error: Option<String>,
+        fallback_wal_ok: Option<bool>,
+    },
     /// Graceful shutdown signal from Core 0.
     Stop,
 }
@@ -295,11 +320,29 @@ pub(crate) enum Core0Cmd {
         body: Vec<u8>,
     },
     /// Durable tablet WAL write forwarded to Core 0 when the VM exposes only a
-    /// single-queue block device (e.g. VirtIO-Blk instead of multi-queue NVMe).
+    /// single-queue block device (e.g. VirtIO-Blk instead of multi-queue NVMe),
+    /// returning `ShardMsg::FallbackWalComplete` BEFORE the HTTP reply is sent.
     FallbackWalWrite {
+        reply_core: usize,
+        owner_core: usize,
+        token: HttpDeferredToken,
         tablet_id: u32,
+        epoch: u64,
         lsn: u64,
         payload: Vec<u8>,
+        response: AppResponse,
+    },
+    /// Synchronous `?durable=s3` write-through snapshot PUT requested by an AP core.
+    DurableS3Put {
+        owner_core: usize,
+        durable_write_id: u64,
+        tablet_id: u32,
+        epoch: u64,
+        lsn: u64,
+        key: String,
+        bytes: Vec<u8>,
+        wal_payload: Vec<u8>,
+        needs_fallback_wal: bool,
     },
     /// AP core served `GET /shutdown` (`qemu-exit` feature).
     #[cfg(feature = "qemu-exit")]

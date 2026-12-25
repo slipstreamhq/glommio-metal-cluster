@@ -10,6 +10,7 @@
 
 use alloc::{string::String, vec, vec::Vec};
 
+use cluster_core::{TabletWalRecord, decode_tablet_wal_body, encode_tablet_wal_body};
 use glommio_cluster_inspect::NvmeInspect;
 use glommio_metal_drivers::MetalBlockDevice;
 use glommio_metal_runtime::now;
@@ -31,14 +32,15 @@ pub(crate) const RAFT_STATE_PAGES: u64 = RAFT_SLOT_PAGES * RAFT_SLOTS;
 const MAX_RAFT_SLOT_BYTES: usize = (RAFT_SLOT_PAGES as usize) * 4096;
 
 /// Maximum tablet WAL pages scanned per slice on cold boot.
-const TABLET_WAL_SCAN_MAX_PAGES: u64 = 256;
+const TABLET_WAL_SCAN_MAX_PAGES: u64 = 1024;
 
 /// Persistent CRC32C NVMe / VirtIO-Blk WAL owning a disjoint LBA page range
-/// `[slice_start..slice_end)` (and double-buffered Raft pages `0..2` on Core 0).
+/// `[slice_start..slice_end)` (and double-buffered Raft pages `0..16` on Core 0).
 pub(crate) struct ClusterWalStore {
     disk: Option<MetalBlockDevice>,
     pub(crate) label: String,
     raft_seq: u64,
+    tablet_wal_seq: u64,
     slice_start: u64,
     slice_end: u64,
     next_tablet_page: u64,
@@ -74,12 +76,12 @@ impl ClusterWalStore {
     }
 
     /// Opens Core 0's WAL slice (`slice_index = 0` of `total_slices`),
-    /// recovering double-buffered Raft state from pages `0..2` and scanning
-    /// Core 0's tablet WAL slice.
+    /// recovering double-buffered Raft state from pages `0..16` and scanning
+    /// Core 0's tablet WAL slice into ordered [`TabletWalRecord`]s.
     pub(crate) fn open_primary_and_recover(
         mut disk: Option<MetalBlockDevice>,
         total_slices: usize,
-    ) -> (Self, Option<Vec<u8>>) {
+    ) -> (Self, Option<Vec<u8>>, Vec<TabletWalRecord>) {
         let label = match &disk {
             Some(d) => String::from(d.label()),
             None => String::from("in-memory (no NVMe WAL disk)"),
@@ -87,6 +89,8 @@ impl ClusterWalStore {
         let mut best_raft_seq = 0u64;
         let mut best_raft_bytes: Option<Vec<u8>> = None;
         let mut recovered_frames = 0u64;
+        let mut tablet_wal_seq = 0u64;
+        let mut recovered_records = Vec::new();
         let mut slice_start = RAFT_STATE_PAGES;
         let mut slice_end = RAFT_STATE_PAGES;
         let mut next_tablet_page = RAFT_STATE_PAGES;
@@ -129,9 +133,12 @@ impl ClusterWalStore {
                 }
             }
 
-            let (scanned, next_pg) = Self::scan_tablet_slice(dev, slice_start, slice_end);
+            let (scanned, highest_seq, next_pg, recs) =
+                Self::scan_tablet_slice(dev, slice_start, slice_end);
             recovered_frames = recovered_frames.saturating_add(scanned);
+            tablet_wal_seq = highest_seq;
             next_tablet_page = next_pg;
+            recovered_records = recs;
         }
 
         (
@@ -139,6 +146,7 @@ impl ClusterWalStore {
                 disk,
                 label,
                 raft_seq: best_raft_seq,
+                tablet_wal_seq,
                 slice_start,
                 slice_end,
                 next_tablet_page,
@@ -149,6 +157,7 @@ impl ClusterWalStore {
                 max_fua_us: 0,
             },
             best_raft_bytes,
+            recovered_records,
         )
     }
 
@@ -158,7 +167,7 @@ impl ClusterWalStore {
         mut disk: Option<MetalBlockDevice>,
         slice_index: usize,
         total_slices: usize,
-    ) -> Self {
+    ) -> (Self, Vec<TabletWalRecord>) {
         let label = match &disk {
             Some(d) => String::from(d.label()),
             None => String::from("core0-wal-fallback"),
@@ -167,41 +176,55 @@ impl ClusterWalStore {
         let mut slice_end = RAFT_STATE_PAGES;
         let mut next_tablet_page = RAFT_STATE_PAGES;
         let mut recovered_frames = 0u64;
+        let mut tablet_wal_seq = 0u64;
+        let mut recovered_records = Vec::new();
 
         if let Some(dev) = &mut disk {
             let limit = Self::wal_page_limit(dev);
             let (s_start, s_end) = Self::slice_bounds(limit, slice_index, total_slices);
             slice_start = s_start;
             slice_end = s_end;
-            let (scanned, next_pg) = Self::scan_tablet_slice(dev, slice_start, slice_end);
+            let (scanned, highest_seq, next_pg, recs) =
+                Self::scan_tablet_slice(dev, slice_start, slice_end);
             recovered_frames = scanned;
+            tablet_wal_seq = highest_seq;
             next_tablet_page = next_pg;
+            recovered_records = recs;
         }
 
-        Self {
-            disk,
-            label,
-            raft_seq: 0,
-            slice_start,
-            slice_end,
-            next_tablet_page,
-            writes_total: 0,
-            bytes_written: 0,
-            recovered_frames,
-            last_fua_us: 0,
-            max_fua_us: 0,
-        }
+        (
+            Self {
+                disk,
+                label,
+                raft_seq: 0,
+                tablet_wal_seq,
+                slice_start,
+                slice_end,
+                next_tablet_page,
+                writes_total: 0,
+                bytes_written: 0,
+                recovered_frames,
+                last_fua_us: 0,
+                max_fua_us: 0,
+            },
+            recovered_records,
+        )
     }
 
-    fn scan_tablet_slice(dev: &mut MetalBlockDevice, start: u64, end: u64) -> (u64, u64) {
+    fn scan_tablet_slice(
+        dev: &mut MetalBlockDevice,
+        start: u64,
+        end: u64,
+    ) -> (u64, u64, u64, Vec<TabletWalRecord>) {
         if end <= start {
-            return (0, start);
+            return (0, 0, start, Vec::new());
         }
         let scan_end = end.min(start.saturating_add(TABLET_WAL_SCAN_MAX_PAGES));
         let mut page_buf = [0u8; 4096];
         let mut recovered = 0u64;
         let mut highest_seq = 0u64;
         let mut highest_page = start;
+        let mut seq_records: Vec<(u64, TabletWalRecord)> = Vec::new();
         for page_idx in start..scan_end {
             if dev.read_page(page_idx, &mut page_buf).is_err() {
                 break;
@@ -221,15 +244,20 @@ impl ClusterWalStore {
                     highest_seq = frame.seq_nr;
                     highest_page = page_idx;
                 }
+                if let Ok(rec) = decode_tablet_wal_body(frame.payload) {
+                    seq_records.push((frame.seq_nr, rec));
+                }
             }
         }
+        seq_records.sort_by_key(|(seq, _)| *seq);
+        let records: Vec<TabletWalRecord> = seq_records.into_iter().map(|(_, r)| r).collect();
         let usable = end - start;
         let next_page = if highest_seq > 0 {
             start + ((highest_page - start + 1) % usable)
         } else {
             start
         };
-        (recovered, next_page)
+        (recovered, highest_seq, next_page, records)
     }
 
     /// Returns `true` if this core owns a local hardware block queue with at
@@ -300,6 +328,7 @@ impl ClusterWalStore {
     pub(crate) fn persist_tablet_wal(
         &mut self,
         tablet_id: u32,
+        epoch: u64,
         lsn: u64,
         payload: &[u8],
         now_ns: u64,
@@ -310,15 +339,14 @@ impl ClusterWalStore {
         if self.slice_end <= self.slice_start {
             return false;
         }
-        let mut body = Vec::with_capacity(4 + payload.len());
-        body.extend_from_slice(&tablet_id.to_le_bytes());
-        body.extend_from_slice(payload);
+        let body = encode_tablet_wal_body(tablet_id, epoch, lsn, payload);
+        let next_seq = self.tablet_wal_seq.saturating_add(1);
 
         let mut frame = Vec::with_capacity(body.len() + 96);
         frame.extend_from_slice(&encode_segment_header());
         if encode_event_frame(
             "tablet-wal",
-            lsn,
+            next_seq,
             now_ns,
             &body,
             DEFAULT_MAX_FRAME_BYTES,
@@ -336,6 +364,7 @@ impl ClusterWalStore {
         let t0 = now().as_nanos();
         if dev.write_page_and_flush(page_idx, &frame).is_ok() {
             let dt_us = now().as_nanos().saturating_sub(t0) / 1_000;
+            self.tablet_wal_seq = next_seq;
             self.writes_total = self.writes_total.saturating_add(1);
             self.bytes_written = self.bytes_written.saturating_add(frame.len() as u64);
             self.last_fua_us = dt_us;

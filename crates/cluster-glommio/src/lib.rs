@@ -25,6 +25,7 @@
 pub mod quic;
 #[cfg(feature = "tls")]
 pub mod tls;
+mod wal;
 
 #[cfg(feature = "quic")]
 pub use crate::quic::GlommioQuicConfig;
@@ -33,7 +34,7 @@ pub use crate::tls::{DEFAULT_CLUSTER_MUX_ALPN, GlommioTlsConfig};
 
 use std::{
     cell::RefCell,
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     io,
     net::{IpAddr, SocketAddr},
     path::PathBuf,
@@ -52,11 +53,12 @@ use cluster_core::InboundControl;
 use cluster_core::{
     AppOutcome, AppRequest, AppResponse, BootstrapStepOutcome, ClusterAction, ClusterBootConfig,
     ClusterEngine, ControlChannel, ControlEnvelope, DiscoveryObject, DiscoveryObjectStore,
-    DiscoveryStoreError, LocalWalStore, MetalApp, MuxFrame, MuxFrameDecoder, MuxOutboundQueue,
-    NodeRuntimeInfo, PeerAddrFilter, PeerCapabilities, S3DiscoveryConfig, S3DiscoveryOrchestrator,
-    SeedPeer, SharedPolicyHook, TransportCapabilities, encode_forwarded_request_head,
-    encode_mux_frame, http_status_line, hydrate_latest_snapshot,
+    DiscoveryStoreError, MetalApp, MuxFrame, MuxFrameDecoder, MuxOutboundQueue, NodeRuntimeInfo,
+    PeerAddrFilter, PeerCapabilities, S3DiscoveryConfig, S3DiscoveryOrchestrator, SeedPeer,
+    SharedPolicyHook, TransportCapabilities, encode_forwarded_request_head, encode_mux_frame,
+    gc_obsolete_snapshots, http_status_line, hydrate_latest_snapshot,
 };
+use crate::wal::GlommioAsyncWal;
 use futures_lite::{
     future,
     io::{AsyncReadExt, AsyncWriteExt},
@@ -490,6 +492,20 @@ enum S3Job {
         tablet_id: u32,
         prefix: String,
     },
+    GcSnapshots {
+        prefix: String,
+        confirmed_key: String,
+        retain_count: usize,
+    },
+}
+
+struct PendingDurableReply {
+    reply: LocalSender<AppResponse>,
+    response: AppResponse,
+}
+
+struct ActionExecResult {
+    tablet_wal_ok: bool,
 }
 
 struct LocalPeerMuxLane {
@@ -591,7 +607,9 @@ struct NodeState<A: MetalApp> {
     app: A,
     service_name: String,
     driver_label: String,
-    wal: Option<LocalWalStore>,
+    wal: Option<GlommioAsyncWal>,
+    pending_durable_s3: BTreeMap<u64, PendingDurableReply>,
+    staged_write_waiters: Vec<LocalSender<()>>,
     boot_instant: Instant,
     app_requests: u64,
     rx_packets: u64,
@@ -599,6 +617,12 @@ struct NodeState<A: MetalApp> {
 }
 
 impl<A: MetalApp> NodeState<A> {
+    fn wake_staged_write_waiters(&mut self) {
+        for tx in self.staged_write_waiters.drain(..) {
+            let _ = tx.try_send(());
+        }
+    }
+
     fn now_ns(&self) -> u64 {
         self.boot_instant
             .elapsed()
@@ -625,7 +649,7 @@ impl<A: MetalApp> NodeState<A> {
             nvme: self
                 .wal
                 .as_ref()
-                .map_or_else(NvmeInspect::default, LocalWalStore::inspect),
+                .map_or_else(NvmeInspect::default, GlommioAsyncWal::inspect),
             net_rx_packets: self.rx_packets,
             net_tx_packets: self.tx_packets,
             net_tx_drops: 0,
@@ -736,8 +760,10 @@ struct BoundGlommioResources {
     app_listener: TcpListener,
     admin_listener: Option<TcpListener>,
     addrs: BoundNodeAddrs,
-    wal: Option<LocalWalStore>,
+    wal: Option<GlommioAsyncWal>,
+    wal_worker: Option<glommio::Task<()>>,
     recovered_raft: Option<Vec<u8>>,
+    recovered_tablet_records: Vec<cluster_core::TabletWalRecord>,
     s3_client: Option<S3Client<GlommioS3HttpClient, GlommioS3Clock>>,
 }
 
@@ -771,17 +797,22 @@ async fn run_glommio_cluster_node_inner<A: MetalApp + 'static>(
         return Err(err);
     }
 
-    let bind_result: io::Result<BoundGlommioResources> = (|| {
-        // Open & validate WAL durability BEFORE binding OS sockets so corrupt
-        // WAL fail-closed errors return immediately without touching ports.
-        let (wal, recovered_raft) = match &cfg.data_dir {
-            Some(dir) => {
-                let (w, rec) = LocalWalStore::open(dir)?;
-                (Some(w), rec)
+    // Open & validate io_uring WAL durability BEFORE binding OS sockets so
+    // corrupt WAL fail-closed errors return immediately without touching ports.
+    let (wal_opt, wal_worker, recovered_raft, recovered_tablet_records) = match &cfg.data_dir {
+        Some(dir) => match GlommioAsyncWal::open(dir).await {
+            Ok((w, rec, worker)) => (Some(w), Some(worker), rec.raft_state, rec.tablet_records),
+            Err(err) => {
+                if let Some(tx) = ready_tx {
+                    let _ = tx.send(Err(io::Error::new(err.kind(), err.to_string())));
+                }
+                return Err(err);
             }
-            None => (None, None),
-        };
+        },
+        None => (None, None, None, Vec::new()),
+    };
 
+    let bind_result: io::Result<BoundGlommioResources> = (|| {
         let (control, swim_addr, raft_addr) = match cfg.transport.clone() {
             GlommioTransportKind::Udp => {
                 let swim_sock = Rc::new(
@@ -923,8 +954,10 @@ async fn run_glommio_cluster_node_inner<A: MetalApp + 'static>(
             app_listener,
             admin_listener,
             addrs,
-            wal,
+            wal: wal_opt,
+            wal_worker,
             recovered_raft,
+            recovered_tablet_records,
             s3_client,
         })
     })();
@@ -935,7 +968,9 @@ async fn run_glommio_cluster_node_inner<A: MetalApp + 'static>(
         admin_listener,
         addrs,
         wal,
+        wal_worker,
         recovered_raft,
+        recovered_tablet_records,
         s3_client,
     } = match bind_result {
         Ok(v) => v,
@@ -994,7 +1029,7 @@ async fn run_glommio_cluster_node_inner<A: MetalApp + 'static>(
         }
     }
 
-    let engine = ClusterEngine::<A::Partition>::with_capabilities_and_hook(
+    let mut engine = ClusterEngine::<A::Partition>::with_capabilities_and_hook(
         cfg.boot.clone(),
         cfg.bind_ip,
         node_epoch,
@@ -1003,12 +1038,17 @@ async fn run_glommio_cluster_node_inner<A: MetalApp + 'static>(
         recovered_raft.as_deref(),
         0,
     );
+    if !recovered_tablet_records.is_empty() {
+        let _ = engine.load_recovered_tablet_wal(recovered_tablet_records);
+    }
     let state = Rc::new(RefCell::new(NodeState {
         engine,
         app,
         service_name,
         driver_label: String::from(caps.name),
         wal,
+        pending_durable_s3: BTreeMap::new(),
+        staged_write_waiters: Vec::new(),
         boot_instant: Instant::now(),
         app_requests: 0,
         rx_packets: 0,
@@ -1252,6 +1292,16 @@ async fn run_glommio_cluster_node_inner<A: MetalApp + 'static>(
     for task in local_tasks {
         task.await;
     }
+    // Drop WAL sender inside `state` so the io_uring WAL worker flushes and closes files cleanly.
+    {
+        let mut st = state.borrow_mut();
+        st.wal = None;
+        st.pending_durable_s3.clear();
+        st.wake_staged_write_waiters();
+    }
+    if let Some(worker) = wal_worker {
+        worker.await;
+    }
     Ok(())
 }
 
@@ -1260,38 +1310,53 @@ async fn execute_actions<A: MetalApp>(
     state: &Rc<RefCell<NodeState<A>>>,
     sender: &Rc<ControlSender>,
     s3_tx: &Option<Rc<LocalSender<S3Job>>>,
-) {
-    // Pass 1: persist WAL frames BEFORE emitting Raft/SWIM/Handoff envelopes.
-    // Fail closed: if Raft persistent state persistence fails, suppress outbound
-    // Raft envelopes so votes/append ACKs are never emitted without durable state.
+) -> ActionExecResult {
+    // Pass 1: persist WAL frames asynchronously over io_uring BEFORE emitting
+    // Raft/SWIM/Handoff envelopes or ACKing HTTP writes (never hold RefCell across .await!).
+    let (wal, now_ns) = {
+        let st = state.borrow();
+        (st.wal.clone(), st.now_ns())
+    };
     let mut raft_persist_ok = true;
-    {
-        let mut st = state.borrow_mut();
-        let now_ns = st.now_ns();
-        for act in &actions {
-            match act {
-                ClusterAction::PersistRaftState { bytes } => {
-                    if let Some(w) = st.wal.as_mut()
-                        && w.append_raft(bytes, now_ns).is_err()
-                    {
-                        raft_persist_ok = false;
-                    }
+    let mut tablet_wal_ok = true;
+    for act in &actions {
+        match act {
+            ClusterAction::PersistRaftState { bytes } => {
+                if let Some(ref w) = wal
+                    && w.append_raft(bytes.clone(), now_ns).await.is_err()
+                {
+                    raft_persist_ok = false;
                 }
-                ClusterAction::PersistTabletWal {
-                    tablet_id,
-                    lsn,
-                    payload,
-                } => {
-                    if let Some(w) = st.wal.as_mut() {
-                        let _ = w.append_tablet(*tablet_id, *lsn, payload, now_ns);
-                    }
-                }
-                _ => {}
             }
+            ClusterAction::PersistTabletWal {
+                tablet_id,
+                epoch,
+                lsn,
+                payload,
+            } => {
+                if let Some(ref w) = wal
+                    && w.append_tablet(*tablet_id, *epoch, *lsn, payload.clone(), now_ns)
+                        .await
+                        .is_err()
+                {
+                    tablet_wal_ok = false;
+                }
+            }
+            ClusterAction::CompactTabletWal {
+                tablet_id,
+                epoch,
+                checkpointed_lsn,
+            } => {
+                if let Some(ref w) = wal {
+                    w.compact_tablet(*tablet_id, *epoch, *checkpointed_lsn);
+                }
+            }
+            _ => {}
         }
     }
 
-    // Pass 2: transmit control envelopes and dispatch S3 jobs.
+    // Pass 2: transmit control envelopes, dispatch S3 jobs, and collect durable S3 completions.
+    let mut durable_completions = Vec::new();
     for act in actions {
         match act.into_control_envelope() {
             Ok(env) => {
@@ -1326,9 +1391,99 @@ async fn execute_actions<A: MetalApp>(
                     let _ = tx.try_send(S3Job::Hydrate { tablet_id, prefix });
                 }
             }
+            Err(ClusterAction::S3GcTabletSnapshots {
+                prefix,
+                confirmed_key,
+                retain_count,
+                ..
+            }) => {
+                if let Some(tx) = s3_tx {
+                    let _ = tx.try_send(S3Job::GcSnapshots {
+                        prefix,
+                        confirmed_key,
+                        retain_count,
+                    });
+                }
+            }
+            Err(ClusterAction::CompleteDurableS3Write(done)) => {
+                durable_completions.push(done);
+            }
             Err(_) => {}
         }
     }
+
+    // Pass 3: finalize any synchronous `?durable=s3` write-through completions
+    // (persist local io_uring WAL before committing RAM and waking the HTTP task).
+    for done in durable_completions {
+        let pending = state
+            .borrow_mut()
+            .pending_durable_s3
+            .remove(&done.durable_write_id);
+        if !done.ok {
+            {
+                let mut st = state.borrow_mut();
+                st.engine
+                    .abort_staged_write(done.tablet_id, done.lsn, false);
+                st.wake_staged_write_waiters();
+            }
+            if let Some(pending) = pending {
+                let msg = done.error.as_deref().unwrap_or("s3_durable_write_failed");
+                let _ = pending
+                    .reply
+                    .try_send(AppResponse::error_json("503 Service Unavailable", msg));
+            }
+            continue;
+        }
+        let wal_now = state.borrow().now_ns();
+        if let Some(ref w) = wal
+            && w.append_tablet(
+                done.tablet_id,
+                done.epoch,
+                done.lsn,
+                done.wal_payload,
+                wal_now,
+            )
+            .await
+            .is_err()
+        {
+            {
+                let mut st = state.borrow_mut();
+                st.engine
+                    .abort_staged_write(done.tablet_id, done.lsn, false);
+                st.wake_staged_write_waiters();
+            }
+            if let Some(pending) = pending {
+                let _ = pending.reply.try_send(AppResponse::error_json(
+                    "503 Service Unavailable",
+                    "wal_persist_failed",
+                ));
+            }
+            continue;
+        }
+        let commit_res = {
+            let mut st = state.borrow_mut();
+            let commit_ns = st.now_ns();
+            let res = st.engine.commit_staged_durable_s3(
+                done.tablet_id,
+                done.epoch,
+                done.lsn,
+                done.key,
+                done.etag,
+                commit_ns,
+            );
+            st.wake_staged_write_waiters();
+            res
+        };
+        if let Some(pending) = pending {
+            let final_resp = match commit_res {
+                Ok(_) => pending.response,
+                Err(err) => AppResponse::error_json("503 Service Unavailable", err),
+            };
+            let _ = pending.reply.try_send(final_resp);
+        }
+    }
+
+    ActionExecResult { tablet_wal_ok }
 }
 
 enum GlommioConnStream {
@@ -1835,6 +1990,20 @@ async fn s3_worker_loop<A: MetalApp>(
                     ),
                 }
             }
+            S3Job::GcSnapshots {
+                prefix,
+                confirmed_key,
+                retain_count,
+            } => {
+                let _ = gc_obsolete_snapshots(
+                    &S3StoreAdapter(&client),
+                    &prefix,
+                    &confirmed_key,
+                    retain_count,
+                )
+                .await;
+                Vec::new()
+            }
             S3Job::Hydrate { tablet_id, prefix } => {
                 let res = hydrate_latest_snapshot(&S3StoreAdapter(&client), &prefix).await;
                 let latency_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
@@ -1959,7 +2128,7 @@ async fn http_accept_loop<A: MetalApp + 'static>(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn handle_http_conn<A: MetalApp>(
+async fn handle_http_conn<A: MetalApp + 'static>(
     mut stream: GlommioConnStream,
     state: Rc<RefCell<NodeState<A>>>,
     sender: Rc<ControlSender>,
@@ -2066,32 +2235,164 @@ async fn handle_http_conn<A: MetalApp>(
         }
     }
 
-    let (outcome, actions) = {
+    {
         let mut st = state.borrow_mut();
         st.app_requests = st.app_requests.saturating_add(1);
-        let now_ns = st.now_ns();
-        let req = AppRequest {
-            method: &method,
-            path: &path,
-            raw_path: &raw_path,
-            body: &body,
-            forwarded,
-            no_forward,
-        };
-        let NodeState { engine, app, .. } = &mut *st;
-        engine.dispatch_http(app, &req, now_ns)
-    };
-    if !actions.is_empty() {
-        execute_actions(actions, &state, &sender, &s3_tx).await;
     }
-
+    let dispatch_deadline = Instant::now() + timeout;
+    let busy_body = AppResponse::error_json("503 Service Unavailable", "tablet_busy").body;
+    let (outcome, actions) = loop {
+        let mut wait_rx = None;
+        let (outcome, actions) = {
+            let mut st = state.borrow_mut();
+            let now_ns = st.now_ns();
+            let req = AppRequest {
+                method: &method,
+                path: &path,
+                raw_path: &raw_path,
+                body: &body,
+                forwarded,
+                no_forward,
+            };
+            let NodeState { engine, app, .. } = &mut *st;
+            let (out, acts) = engine.dispatch_http(app, &req, now_ns);
+            if acts.is_empty()
+                && matches!(
+                    &out,
+                    AppOutcome::Respond(r)
+                        if r.status == "503 Service Unavailable" && r.body == busy_body
+                )
+                && Instant::now() < dispatch_deadline
+            {
+                let (tx, rx) = local_channel::new_bounded::<()>(1);
+                st.staged_write_waiters.push(tx);
+                wait_rx = Some(rx);
+            }
+            (out, acts)
+        };
+        let Some(rx) = wait_rx else {
+            break (outcome, actions);
+        };
+        let Some(rem) = dispatch_deadline.checked_duration_since(Instant::now()) else {
+            break (outcome, actions);
+        };
+        if glommio::future::timeout(rem, rx.recv()).await.is_err() {
+            break (outcome, actions);
+        }
+    };
     match outcome {
         AppOutcome::Respond(resp) => {
+            if !actions.is_empty() {
+                execute_actions(actions, &state, &sender, &s3_tx).await;
+            }
             write_response(&mut stream, resp.status, resp.content_type, &resp.body).await?;
+        }
+        AppOutcome::PersistThenRespond {
+            tablet_id,
+            epoch,
+            lsn,
+            response,
+        } => {
+            // Run WAL flush + staged commit/abort in an uncancellable local task
+            // so HTTP timeout or client drop never leaks `staged_writes` or
+            // diverges on-disk WAL from in-memory state.
+            let (reply_tx, reply_rx) = local_channel::new_bounded::<AppResponse>(1);
+            let st_bg = Rc::clone(&state);
+            let snd_bg = Rc::clone(&sender);
+            let s3_bg = s3_tx.clone();
+            glommio::spawn_local(async move {
+                let exec_res = if !actions.is_empty() {
+                    execute_actions(actions, &st_bg, &snd_bg, &s3_bg).await
+                } else {
+                    ActionExecResult {
+                        tablet_wal_ok: true,
+                    }
+                };
+                let final_resp = {
+                    let mut st = st_bg.borrow_mut();
+                    let resp = if !exec_res.tablet_wal_ok {
+                        st.engine.abort_staged_write(tablet_id, lsn, false);
+                        AppResponse::error_json("503 Service Unavailable", "wal_persist_failed")
+                    } else {
+                        let commit_ns = st.now_ns();
+                        match st
+                            .engine
+                            .commit_staged_write(tablet_id, epoch, lsn, commit_ns)
+                        {
+                            Ok(_) => response,
+                            Err(err) => AppResponse::error_json("503 Service Unavailable", err),
+                        }
+                    };
+                    st.wake_staged_write_waiters();
+                    resp
+                };
+                let _ = reply_tx.try_send(final_resp);
+            })
+            .detach();
+            let final_resp = match reply_rx.recv().await {
+                Some(resp) => resp,
+                None => AppResponse::error_json("503 Service Unavailable", "wal_task_cancelled"),
+            };
+            write_response(
+                &mut stream,
+                final_resp.status,
+                final_resp.content_type,
+                &final_resp.body,
+            )
+            .await?;
+        }
+        AppOutcome::DeferDurableS3 {
+            durable_write_id,
+            tablet_id,
+            lsn,
+            response,
+            ..
+        } => {
+            if s3_tx.is_none() {
+                {
+                    let mut st = state.borrow_mut();
+                    st.engine.abort_staged_write(tablet_id, lsn, false);
+                    st.wake_staged_write_waiters();
+                }
+                let resp = AppResponse::error_json("503 Service Unavailable", "s3_not_enabled");
+                write_response(&mut stream, resp.status, resp.content_type, &resp.body).await?;
+                return Ok(());
+            }
+            let (tx, rx) = local_channel::new_bounded::<AppResponse>(1);
+            state.borrow_mut().pending_durable_s3.insert(
+                durable_write_id,
+                PendingDurableReply {
+                    reply: tx,
+                    response,
+                },
+            );
+            if !actions.is_empty() {
+                execute_actions(actions, &state, &sender, &s3_tx).await;
+            }
+            let final_resp = match glommio::future::timeout(timeout, rx.recv()).await {
+                Ok(Some(r)) => r,
+                _ => {
+                    state
+                        .borrow_mut()
+                        .pending_durable_s3
+                        .remove(&durable_write_id);
+                    AppResponse::error_json("504 Gateway Timeout", "durable_s3_timeout")
+                }
+            };
+            write_response(
+                &mut stream,
+                final_resp.status,
+                final_resp.content_type,
+                &final_resp.body,
+            )
+            .await?;
         }
         AppOutcome::Forward {
             owner_http_addr, ..
         } => {
+            if !actions.is_empty() {
+                execute_actions(actions, &state, &sender, &s3_tx).await;
+            }
             match forward_http_request(
                 owner_http_addr,
                 &method,
