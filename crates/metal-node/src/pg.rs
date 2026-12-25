@@ -13,8 +13,9 @@ use glommio_metal_net::{
     fill_metal_random, rustls::ClientConfig, rustls_pki_types::ServerName,
 };
 pub use pg_client_core::portable::{
-    PgAsyncStream, PgClient, PgColumn, PgConnectConfig, PgParam, PgRow, PgServerError, PgSslMode,
-    PgWireError, SqlExecutor, TransactionStatus,
+    LocalPgPool, LocalPgSession, PgAsyncStream, PgClient, PgColumn, PgConnectConfig, PgParam,
+    PgRow, PgServerError, PgSslMode, PgWireError, SqlExecutor, SqlPool, SqlSession,
+    TransactionStatus,
 };
 
 /// Default per-operation TCP/TLS timeout for bare-metal PostgreSQL connections.

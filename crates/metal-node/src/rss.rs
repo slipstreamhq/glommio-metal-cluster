@@ -13,7 +13,9 @@ use core::{
     time::Duration,
 };
 
-use cluster_core::{AppResponse, ClusterBootConfig, ShardTopologySnapshot, TabletWalRecord};
+use cluster_core::{
+    AppResponse, ClusterBootConfig, DeferredAppTask, ShardTopologySnapshot, TabletWalRecord,
+};
 use glommio_cluster_inspect::{AdminConfig, AdminMode, AdminRoute, PROMETHEUS_CONTENT_TYPE};
 use glommio_metal_net::{
     ConnTimeoutConfig, HttpDeferredToken, HttpResponder, HttpServerConfig, MetalHttpWsServer,
@@ -286,6 +288,15 @@ pub(crate) enum ShardMsg {
         error: Option<String>,
         fallback_wal_ok: Option<bool>,
     },
+    /// Completion of an off-control-loop [`cluster_core::AppOutcome::DeferAsync`]
+    /// task executed by Core 0's async app worker, delivered back to the core
+    /// owning `task.tablet_id` so `dispatch_async_complete` runs on its owner.
+    AsyncAppComplete {
+        reply_core: usize,
+        token: HttpDeferredToken,
+        task: DeferredAppTask,
+        result: Result<Vec<u8>, String>,
+    },
     /// Graceful shutdown signal from Core 0.
     Stop,
 }
@@ -344,6 +355,14 @@ pub(crate) enum Core0Cmd {
         wal_payload: Vec<u8>,
         needs_fallback_wal: bool,
     },
+    /// Off-control-loop [`cluster_core::AppOutcome::DeferAsync`] execution requested
+    /// by an AP core, delivering `ShardMsg::AsyncAppComplete` back to `owner_core`.
+    RunAsyncApp {
+        owner_core: usize,
+        reply_core: usize,
+        token: HttpDeferredToken,
+        task: DeferredAppTask,
+    },
     /// AP core served `GET /shutdown` (`qemu-exit` feature).
     #[cfg(feature = "qemu-exit")]
     ShutdownRequested,
@@ -363,13 +382,18 @@ pub(crate) enum ForwardJob {
 }
 
 /// Completed deferred HTTP response delivered back to the originating core's
-/// `MetalHttpWsServer::complete_deferred` queue (for both intra-node and
-/// cross-node forwards).
+/// `MetalHttpWsServer::complete_deferred_response` queue (for both intra-node
+/// and cross-node forwards and off-control-loop async completions).
 pub(crate) struct ForwardDone {
     pub(crate) token: HttpDeferredToken,
-    pub(crate) status: &'static str,
-    pub(crate) content_type: &'static str,
-    pub(crate) body: Vec<u8>,
+    pub(crate) resp: AppResponse,
+}
+
+impl ForwardDone {
+    #[inline]
+    pub(crate) const fn new(token: HttpDeferredToken, resp: AppResponse) -> Self {
+        Self { token, resp }
+    }
 }
 
 /// Cancel-safe, zero-loss idle park racing a core's [`MetalNetStack::wait_for_activity`]

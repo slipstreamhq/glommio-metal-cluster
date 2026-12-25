@@ -52,7 +52,9 @@ use alloc::{boxed::Box, collections::BTreeMap, format, rc::Rc, string::String, s
 use core::{
     cell::{Cell, RefCell},
     fmt::Write as _,
-    net::IpAddr,
+    future::Future,
+    marker::PhantomData,
+    net::{IpAddr, Ipv4Addr},
     panic::PanicInfo,
     sync::atomic::{AtomicBool, Ordering},
     time::Duration,
@@ -62,7 +64,7 @@ use glommio_cluster_inspect::NvmeInspect;
 pub use cluster_core::{
     AppContext, AppOutcome, AppRequest, AppResponse, BootTransportMode, BootstrapStepOutcome,
     ClusterAction, ClusterBootConfig, ClusterEngine, ClusterPolicy, ClusterProfile, ControlChannel,
-    ControlEnvelope, DiscoveryObject, DiscoveryObjectStore, DiscoveryStoreError,
+    ControlEnvelope, DeferredAppTask, DiscoveryObject, DiscoveryObjectStore, DiscoveryStoreError,
     DurableS3Completion, KeyRoute, KvApp, KvPartition, LocalShardEngine, MembershipManifestEntry,
     MetalApp, NodeRuntimeInfo, PartitionHandle, PartitionState, PartitionedApp, S3DiscoveryConfig,
     S3DiscoveryOrchestrator, SeedPeer, ShardEffect, ShardTopologySnapshot, SimAppCluster,
@@ -76,8 +78,8 @@ use glommio_metal_drivers::{
 };
 pub use glommio_metal_hal::uefi_abi::{Handle, Status, SystemTable};
 use glommio_metal_net::{
-    MetalAwsTokenRefresher, MetalHttpClient, MetalHttpClientConfig, MetalHttpRequest,
-    MetalNetStack, MetalNetWorkerSpec, MetalWallClock, RssSteerConfig,
+    HttpDeferredToken, MetalAwsTokenRefresher, MetalHttpClient, MetalHttpClientConfig,
+    MetalHttpRequest, MetalNetStack, MetalNetWorkerSpec, MetalWallClock, RssSteerConfig,
     aws_credentials_to_s3_provider,
     cloud_auth_core::{AwsAuthConfig, AwsCredentials, AwsCredentialsBackend, AwsCredentialsClient},
     s3_core::{ObjectStore, ObjectStoreError, PutCondition, S3Client, S3CoreConfig},
@@ -104,6 +106,85 @@ use crate::{
 
 /// Initial fallback UTC Unix timestamp before IMDSv2 HTTP `Date` calibration.
 const FALLBACK_UNIX_SECS: u64 = 1_766_000_000;
+
+/// Maximum concurrent off-control-loop [`AppOutcome::DeferAsync`] tasks on bare metal.
+const MAX_CONCURRENT_ASYNC_APP_TASKS: usize = 32;
+
+/// Resources supplied to [`MetalAsyncApp::run_async_task`] when executing an
+/// [`AppOutcome::DeferAsync`] task off the Raft/SWIM control loop on bare metal.
+pub struct MetalAsyncTaskContext {
+    /// Zero-based core index running the async executor (`0`).
+    pub core_id: usize,
+    /// Core-local DNS resolver & ephemeral port allocator.
+    pub dns: MetalDnsResolver,
+    /// Reusable outbound HTTP/1.1 + WebPKI TLS 1.3 client.
+    pub http_client: MetalHttpClient,
+    /// Optional WebPKI TLS 1.3 client config for outbound TLS / STARTTLS.
+    pub tls_config: Option<Arc<ClientConfig>>,
+    /// IMDSv2-calibrated UTC wall clock.
+    pub clock: MetalWallClock,
+    /// Authoritative DHCPv4 IPv4 address of this node.
+    pub local_ip: Ipv4Addr,
+    /// Optional S3 client when S3 is configured in `user_data`.
+    pub s3_client: Option<MetalS3Client>,
+}
+
+/// Optional extension of [`MetalApp`] for clustered bare-metal apps that emit
+/// [`AppOutcome::DeferAsync`] to run off-control-loop async I/O (PostgreSQL,
+/// S3, outbound HTTP/HTTPS) without stalling Raft/SWIM heartbeats.
+pub trait MetalAsyncApp: MetalApp {
+    /// Executes one deferred async task off the Raft/SWIM loop, returning
+    /// `Ok(bytes)` or `Err(msg)` delivered back to [`PartitionedApp::on_async_complete`].
+    fn run_async_task(
+        task: DeferredAppTask,
+        ctx: Rc<MetalAsyncTaskContext>,
+    ) -> impl Future<Output = Result<Vec<u8>, String>>;
+}
+
+trait MetalAsyncTaskRunner: 'static {
+    const ENABLED: bool;
+
+    fn run(
+        task: DeferredAppTask,
+        ctx: Rc<MetalAsyncTaskContext>,
+    ) -> impl Future<Output = Result<Vec<u8>, String>>;
+}
+
+struct NoopAsyncTaskRunner;
+
+impl MetalAsyncTaskRunner for NoopAsyncTaskRunner {
+    const ENABLED: bool = false;
+
+    async fn run(
+        _task: DeferredAppTask,
+        _ctx: Rc<MetalAsyncTaskContext>,
+    ) -> Result<Vec<u8>, String> {
+        Err(String::from("async_io_handler_not_configured"))
+    }
+}
+
+struct AppAsyncTaskRunner<A: MetalAsyncApp>(PhantomData<fn() -> A>);
+
+impl<A: MetalAsyncApp> MetalAsyncTaskRunner for AppAsyncTaskRunner<A> {
+    const ENABLED: bool = true;
+
+    async fn run(
+        task: DeferredAppTask,
+        ctx: Rc<MetalAsyncTaskContext>,
+    ) -> Result<Vec<u8>, String> {
+        A::run_async_task(task, ctx).await
+    }
+}
+
+enum AsyncAppJob {
+    Run {
+        owner_core: usize,
+        reply_core: usize,
+        token: HttpDeferredToken,
+        task: DeferredAppTask,
+    },
+    Stop,
+}
 
 /// Configuration knobs for [`run_uefi_app`].
 #[derive(Clone, Copy, Debug)]
@@ -170,6 +251,20 @@ macro_rules! metal_node_main {
     ($app:ty, $cfg:expr) => {
         $crate::__metal_efi_main!(($cfg).log_tag, |image_handle, system_table| {
             $crate::run_uefi_app::<$app>(image_handle, system_table, $cfg)
+        });
+    };
+}
+
+/// Defines `#[global_allocator]`, `#[panic_handler]`, and the UEFI `efi_main`
+/// entry point for a [`MetalAsyncApp`] supporting [`AppOutcome::DeferAsync`].
+#[macro_export]
+macro_rules! metal_async_node_main {
+    ($app:ty) => {
+        $crate::metal_async_node_main!($app, $crate::MetalNodeConfig::default());
+    };
+    ($app:ty, $cfg:expr) => {
+        $crate::__metal_efi_main!(($cfg).log_tag, |image_handle, system_table| {
+            $crate::run_uefi_app_async::<$app>(image_handle, system_table, $cfg)
         });
     };
 }
@@ -412,12 +507,7 @@ async fn ap_entry_main<A: MetalApp>(ctx: ShardContext, shared: Arc<ClusterShared
         let mut had_work = false;
         while let Some(done) = staged_done.take().or_else(|| done_rx.try_recv().ok()) {
             had_work = true;
-            let _ = app_server.complete_deferred(
-                done.token,
-                done.status,
-                done.content_type,
-                &done.body,
-            );
+            let _ = app_server.complete_deferred_response(done.token, &done.resp);
         }
 
         // 2. Drain cross-core shard messages (topology updates, snapshots, intra-node forwards, stop).
@@ -455,12 +545,7 @@ async fn ap_entry_main<A: MetalApp>(ctx: ShardContext, shared: Arc<ClusterShared
                         AppOutcome::Respond(resp) => {
                             pending_effects.extend(effs);
                             if let Some(rtx) = shared.reply_txs.get(reply_core) {
-                                let _ = rtx.try_send(ForwardDone {
-                                    token,
-                                    status: resp.status,
-                                    content_type: resp.content_type,
-                                    body: resp.body,
-                                });
+                                let _ = rtx.try_send(ForwardDone::new(token, resp));
                             }
                         }
                         AppOutcome::PersistThenRespond {
@@ -511,12 +596,7 @@ async fn ap_entry_main<A: MetalApp>(ctx: ShardContext, shared: Arc<ClusterShared
                                     }
                                 };
                                 if let Some(rtx) = shared.reply_txs.get(reply_core) {
-                                    let _ = rtx.try_send(ForwardDone {
-                                        token,
-                                        status: resp.status,
-                                        content_type: resp.content_type,
-                                        body: resp.body,
-                                    });
+                                    let _ = rtx.try_send(ForwardDone::new(token, resp));
                                 }
                             } else if shared
                                 .core0_cmd_tx
@@ -534,12 +614,13 @@ async fn ap_entry_main<A: MetalApp>(ctx: ShardContext, shared: Arc<ClusterShared
                             {
                                 shard.abort_staged_write(tablet_id, lsn, false);
                                 if let Some(rtx) = shared.reply_txs.get(reply_core) {
-                                    let _ = rtx.try_send(ForwardDone {
+                                    let _ = rtx.try_send(ForwardDone::new(
                                         token,
-                                        status: "503 Service Unavailable",
-                                        content_type: "application/json",
-                                        body: b"{\"error\":\"wal_queue_full\"}\n".to_vec(),
-                                    });
+                                        AppResponse::error_json(
+                                            "503 Service Unavailable",
+                                            "wal_queue_full",
+                                        ),
+                                    ));
                                 }
                             }
                         }
@@ -558,6 +639,28 @@ async fn ap_entry_main<A: MetalApp>(ctx: ShardContext, shared: Arc<ClusterShared
                             );
                             pending_effects.extend(effs);
                         }
+                        AppOutcome::DeferAsync(task) => {
+                            pending_effects.extend(effs);
+                            if shared
+                                .core0_cmd_tx
+                                .try_send(Core0Cmd::RunAsyncApp {
+                                    owner_core: shard_id,
+                                    reply_core,
+                                    token,
+                                    task,
+                                })
+                                .is_err()
+                                && let Some(rtx) = shared.reply_txs.get(reply_core)
+                            {
+                                let _ = rtx.try_send(ForwardDone::new(
+                                    token,
+                                    AppResponse::error_json(
+                                        "503 Service Unavailable",
+                                        "async_queue_full",
+                                    ),
+                                ));
+                            }
+                        }
                         AppOutcome::Forward { owner_http_addr, .. } => {
                             pending_effects.extend(effs);
                             forwarded_remote = forwarded_remote.saturating_add(1);
@@ -573,12 +676,145 @@ async fn ap_entry_main<A: MetalApp>(ctx: ShardContext, shared: Arc<ClusterShared
                         AppOutcome::ForwardLocalCore { .. } => {
                             pending_effects.extend(effs);
                             if let Some(rtx) = shared.reply_txs.get(reply_core) {
-                                let _ = rtx.try_send(ForwardDone {
+                                let _ = rtx.try_send(ForwardDone::new(
                                     token,
-                                    status: "503 Service Unavailable",
-                                    content_type: "application/json",
-                                    body: b"{\"error\":\"shard_routing_changed\"}\n".to_vec(),
+                                    AppResponse::error_json(
+                                        "503 Service Unavailable",
+                                        "shard_routing_changed",
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                }
+                ShardMsg::AsyncAppComplete {
+                    reply_core,
+                    token,
+                    task,
+                    result,
+                } => {
+                    let (outcome, effs) =
+                        shard.dispatch_async_complete(&mut app, &task, result, now().as_nanos());
+                    match outcome {
+                        AppOutcome::Respond(resp) => {
+                            pending_effects.extend(effs);
+                            if let Some(rtx) = shared.reply_txs.get(reply_core) {
+                                let _ = rtx.try_send(ForwardDone::new(token, resp));
+                            }
+                        }
+                        AppOutcome::PersistThenRespond {
+                            tablet_id,
+                            epoch,
+                            lsn,
+                            response,
+                        } => {
+                            let mut wal_payload = None;
+                            for eff in effs {
+                                match eff {
+                                    ShardEffect::PersistTabletWal { payload, .. } => {
+                                        wal_payload = Some(payload);
+                                    }
+                                    other => pending_effects.push(other),
+                                }
+                            }
+                            if wal.has_local_disk() {
+                                let ok = wal_payload.as_deref().is_none_or(|p| {
+                                    wal.persist_tablet_wal(tablet_id, epoch, lsn, p, now().as_nanos())
                                 });
+                                let resp = if !ok {
+                                    shard.abort_staged_write(tablet_id, lsn, false);
+                                    AppResponse::error_json(
+                                        "503 Service Unavailable",
+                                        "wal_persist_failed",
+                                    )
+                                } else {
+                                    match shard.commit_staged_write(
+                                        tablet_id,
+                                        epoch,
+                                        lsn,
+                                        now().as_nanos(),
+                                    ) {
+                                        Ok(items) => {
+                                            pending_effects.push(ShardEffect::ReportTabletMeta {
+                                                tablet_id,
+                                                lsn,
+                                                dirty: true,
+                                                item_count: items,
+                                            });
+                                            response
+                                        }
+                                        Err(err) => AppResponse::error_json(
+                                            "503 Service Unavailable",
+                                            err,
+                                        ),
+                                    }
+                                };
+                                if let Some(rtx) = shared.reply_txs.get(reply_core) {
+                                    let _ = rtx.try_send(ForwardDone::new(token, resp));
+                                }
+                            } else if shared
+                                .core0_cmd_tx
+                                .try_send(Core0Cmd::FallbackWalWrite {
+                                    reply_core,
+                                    owner_core: shard_id,
+                                    token,
+                                    tablet_id,
+                                    epoch,
+                                    lsn,
+                                    payload: wal_payload.unwrap_or_default(),
+                                    response,
+                                })
+                                .is_err()
+                            {
+                                shard.abort_staged_write(tablet_id, lsn, false);
+                                if let Some(rtx) = shared.reply_txs.get(reply_core) {
+                                    let _ = rtx.try_send(ForwardDone::new(
+                                        token,
+                                        AppResponse::error_json(
+                                            "503 Service Unavailable",
+                                            "wal_queue_full",
+                                        ),
+                                    ));
+                                }
+                            }
+                        }
+                        AppOutcome::DeferDurableS3 {
+                            durable_write_id,
+                            response,
+                            ..
+                        } => {
+                            ap_pending_durable.insert(
+                                durable_write_id,
+                                PendingMetalDurableS3 {
+                                    reply_core,
+                                    token,
+                                    response,
+                                },
+                            );
+                            pending_effects.extend(effs);
+                        }
+                        AppOutcome::DeferAsync(_) => {
+                            pending_effects.extend(effs);
+                            if let Some(rtx) = shared.reply_txs.get(reply_core) {
+                                let _ = rtx.try_send(ForwardDone::new(
+                                    token,
+                                    AppResponse::error_json(
+                                        "500 Internal Server Error",
+                                        "nested_defer_async_not_supported",
+                                    ),
+                                ));
+                            }
+                        }
+                        AppOutcome::Forward { .. } | AppOutcome::ForwardLocalCore { .. } => {
+                            pending_effects.extend(effs);
+                            if let Some(rtx) = shared.reply_txs.get(reply_core) {
+                                let _ = rtx.try_send(ForwardDone::new(
+                                    token,
+                                    AppResponse::error_json(
+                                        "503 Service Unavailable",
+                                        "ownership_changed_after_async",
+                                    ),
+                                ));
                             }
                         }
                     }
@@ -610,12 +846,7 @@ async fn ap_entry_main<A: MetalApp>(ctx: ShardContext, shared: Arc<ClusterShared
                         }
                     };
                     if let Some(rtx) = shared.reply_txs.get(reply_core) {
-                        let _ = rtx.try_send(ForwardDone {
-                            token,
-                            status: resp.status,
-                            content_type: resp.content_type,
-                            body: resp.body,
-                        });
+                        let _ = rtx.try_send(ForwardDone::new(token, resp));
                     }
                 }
                 ShardMsg::DurableS3Complete {
@@ -685,12 +916,7 @@ async fn ap_entry_main<A: MetalApp>(ctx: ShardContext, shared: Arc<ClusterShared
                     if let Some(p) = pending
                         && let Some(rtx) = shared.reply_txs.get(p.reply_core)
                     {
-                        let _ = rtx.try_send(ForwardDone {
-                            token: p.token,
-                            status: resp.status,
-                            content_type: resp.content_type,
-                            body: resp.body,
-                        });
+                        let _ = rtx.try_send(ForwardDone::new(p.token, resp));
                     }
                 }
                 ShardMsg::RequestSnapshot {
@@ -745,12 +971,7 @@ async fn ap_entry_main<A: MetalApp>(ctx: ShardContext, shared: Arc<ClusterShared
                         && let Some(rtx) = shared.reply_txs.get(p.reply_core)
                     {
                         let resp = AppResponse::error_json("503 Service Unavailable", "tablet_dropped");
-                        let _ = rtx.try_send(ForwardDone {
-                            token: p.token,
-                            status: resp.status,
-                            content_type: resp.content_type,
-                            body: resp.body,
-                        });
+                        let _ = rtx.try_send(ForwardDone::new(p.token, resp));
                     }
                     shard.drop_tablet(tablet_id);
                 }
@@ -818,12 +1039,7 @@ async fn ap_entry_main<A: MetalApp>(ctx: ShardContext, shared: Arc<ClusterShared
                 match outcome {
                     AppOutcome::Respond(resp) => {
                         pending_effects.extend(effs);
-                        responder.respond(
-                            resp.status,
-                            resp.content_type,
-                            &resp.body,
-                            req.keep_alive,
-                        );
+                        responder.respond_http(&resp, req.keep_alive);
                     }
                     AppOutcome::PersistThenRespond {
                         tablet_id,
@@ -871,12 +1087,7 @@ async fn ap_entry_main<A: MetalApp>(ctx: ShardContext, shared: Arc<ClusterShared
                                     }
                                 }
                             };
-                            responder.respond(
-                                resp.status,
-                                resp.content_type,
-                                &resp.body,
-                                req.keep_alive,
-                            );
+                            responder.respond_http(&resp, req.keep_alive);
                         } else {
                             let token = responder.defer(req.keep_alive);
                             if shared
@@ -895,12 +1106,13 @@ async fn ap_entry_main<A: MetalApp>(ctx: ShardContext, shared: Arc<ClusterShared
                             {
                                 shard.abort_staged_write(tablet_id, lsn, false);
                                 if let Some(rtx) = shared.reply_txs.get(shard_id) {
-                                    let _ = rtx.try_send(ForwardDone {
+                                    let _ = rtx.try_send(ForwardDone::new(
                                         token,
-                                        status: "503 Service Unavailable",
-                                        content_type: "application/json",
-                                        body: b"{\"error\":\"wal_queue_full\"}\n".to_vec(),
-                                    });
+                                        AppResponse::error_json(
+                                            "503 Service Unavailable",
+                                            "wal_queue_full",
+                                        ),
+                                    ));
                                 }
                             }
                         }
@@ -920,6 +1132,29 @@ async fn ap_entry_main<A: MetalApp>(ctx: ShardContext, shared: Arc<ClusterShared
                             },
                         );
                         pending_effects.extend(effs);
+                    }
+                    AppOutcome::DeferAsync(task) => {
+                        pending_effects.extend(effs);
+                        let token = responder.defer(req.keep_alive);
+                        if shared
+                            .core0_cmd_tx
+                            .try_send(Core0Cmd::RunAsyncApp {
+                                owner_core: shard_id,
+                                reply_core: shard_id,
+                                token,
+                                task,
+                            })
+                            .is_err()
+                            && let Some(rtx) = shared.reply_txs.get(shard_id)
+                        {
+                            let _ = rtx.try_send(ForwardDone::new(
+                                token,
+                                AppResponse::error_json(
+                                    "503 Service Unavailable",
+                                    "async_queue_full",
+                                ),
+                            ));
+                        }
                     }
                     AppOutcome::ForwardLocalCore { target_core, .. } => {
                         pending_effects.extend(effs);
@@ -1025,12 +1260,13 @@ async fn ap_entry_main<A: MetalApp>(ctx: ShardContext, shared: Arc<ClusterShared
                             if let Some(pending) = ap_pending_durable.remove(&durable_write_id)
                                 && let Some(rtx) = shared.reply_txs.get(pending.reply_core)
                             {
-                                let _ = rtx.try_send(ForwardDone {
-                                    token: pending.token,
-                                    status: "503 Service Unavailable",
-                                    content_type: "application/json",
-                                    body: b"{\"error\":\"s3_queue_full\"}\n".to_vec(),
-                                });
+                                let _ = rtx.try_send(ForwardDone::new(
+                                    pending.token,
+                                    AppResponse::error_json(
+                                        "503 Service Unavailable",
+                                        "s3_queue_full",
+                                    ),
+                                ));
                             }
                         }
                     }
@@ -1522,24 +1758,21 @@ async fn forward_worker_task(
                     max_response_bytes: 64 * 1024,
                 };
                 let done = match http.send(req).await {
-                    Ok(resp) => ForwardDone {
+                    Ok(resp) => ForwardDone::new(
                         token,
-                        status: cluster_core::http_status_line(resp.status),
-                        content_type: map_content_type(&resp.headers),
-                        body: resp.body,
-                    },
-                    Err(err) => {
-                        let resp = HttpResponse::error_json(
+                        HttpResponse::new(
+                            cluster_core::http_status_line(resp.status),
+                            map_content_type(&resp.headers),
+                            resp.body,
+                        ),
+                    ),
+                    Err(err) => ForwardDone::new(
+                        token,
+                        HttpResponse::error_json(
                             "502 Bad Gateway",
                             &format!("forward_failed: {err}"),
-                        );
-                        ForwardDone {
-                            token,
-                            status: resp.status,
-                            content_type: resp.content_type,
-                            body: resp.body,
-                        }
-                    }
+                        ),
+                    ),
                 };
                 fwd_inflight.set(fwd_inflight.get().saturating_sub(1));
                 if let Some(tx) = reply_txs.get(reply_core) {
@@ -1550,8 +1783,80 @@ async fn forward_worker_task(
     }
 }
 
+async fn async_app_worker_task<R: MetalAsyncTaskRunner>(
+    ctx: Rc<MetalAsyncTaskContext>,
+    mut rx: MetalReceiver<AsyncAppJob>,
+    shard_txs: Vec<MetalSender<ShardMsg>>,
+    reply_txs: Vec<MetalSender<ForwardDone>>,
+    async_inflight: Rc<Cell<usize>>,
+) {
+    let concurrency = Rc::new(Semaphore::new(MAX_CONCURRENT_ASYNC_APP_TASKS as u64));
+    while let Some(job) = rx.recv().await {
+        match job {
+            AsyncAppJob::Stop => {
+                let _all_drained = concurrency
+                    .acquire_permit(MAX_CONCURRENT_ASYNC_APP_TASKS as u64)
+                    .await;
+                break;
+            }
+            AsyncAppJob::Run {
+                owner_core,
+                reply_core,
+                token,
+                task,
+            } => {
+                if !R::ENABLED {
+                    if let Some(stx) = shard_txs.get(owner_core) {
+                        let _ = stx.try_send(ShardMsg::AsyncAppComplete {
+                            reply_core,
+                            token,
+                            task,
+                            result: Err(String::from("async_io_handler_not_configured")),
+                        });
+                    }
+                    continue;
+                }
+                if async_inflight.get() >= MAX_CONCURRENT_ASYNC_APP_TASKS {
+                    if let Some(rtx) = reply_txs.get(reply_core) {
+                        let _ = rtx.try_send(ForwardDone::new(
+                            token,
+                            AppResponse::error_json(
+                                "429 Too Many Requests",
+                                "async_io_concurrency_limit",
+                            ),
+                        ));
+                    }
+                    continue;
+                }
+                let Ok(permit) = concurrency.acquire_static_permit(1).await else {
+                    continue;
+                };
+                async_inflight.set(async_inflight.get().saturating_add(1));
+                let ctx_clone = Rc::clone(&ctx);
+                let owner_tx = shard_txs.get(owner_core).cloned();
+                let inflight_ref = Rc::clone(&async_inflight);
+                spawn_local(async move {
+                    let _permit = permit;
+                    let result = R::run(task.clone(), ctx_clone).await;
+                    inflight_ref.set(inflight_ref.get().saturating_sub(1));
+                    if let Some(stx) = owner_tx {
+                        let _ = stx.try_send(ShardMsg::AsyncAppComplete {
+                            reply_core,
+                            token,
+                            task,
+                            result,
+                        });
+                    }
+                })
+                .detach();
+            }
+        }
+    }
+}
+
 /// Parks Core 0 via `wait_net_or_channels` strictly when no sibling Core-0
-/// async worker (`s3_inflight == 0 && fwd_inflight == 0`) can borrow `net`.
+/// async worker (`s3_inflight == 0 && fwd_inflight == 0 && async_inflight == 0`)
+/// can borrow `net`.
 #[allow(clippy::await_holding_refcell_ref, clippy::too_many_arguments)]
 async fn wait_core0_idle(
     net: &Rc<RefCell<MetalNetStack<'static>>>,
@@ -1584,6 +1889,32 @@ async fn wait_core0_idle(
 /// # Safety
 /// Must only be invoked once from `efi_main` with valid UEFI firmware pointers.
 pub unsafe fn run_uefi_app<A: MetalApp>(
+    image_handle: Handle,
+    system_table: *const SystemTable,
+    node_cfg: MetalNodeConfig,
+) -> Status {
+    // SAFETY: Caller upholds valid UEFI handoff invariants.
+    unsafe { run_uefi_app_inner::<A, NoopAsyncTaskRunner>(image_handle, system_table, node_cfg) }
+}
+
+/// Boots the bare-metal UEFI kernel for a [`MetalAsyncApp`] supporting
+/// off-control-loop [`AppOutcome::DeferAsync`] I/O (PostgreSQL, S3, outbound
+/// HTTP/HTTPS) without stalling Raft/SWIM heartbeats.
+///
+/// # Safety
+/// Must only be invoked once from `efi_main` with valid UEFI firmware pointers.
+pub unsafe fn run_uefi_app_async<A: MetalAsyncApp>(
+    image_handle: Handle,
+    system_table: *const SystemTable,
+    node_cfg: MetalNodeConfig,
+) -> Status {
+    // SAFETY: Caller upholds valid UEFI handoff invariants.
+    unsafe {
+        run_uefi_app_inner::<A, AppAsyncTaskRunner<A>>(image_handle, system_table, node_cfg)
+    }
+}
+
+unsafe fn run_uefi_app_inner<A: MetalApp, R: MetalAsyncTaskRunner>(
     image_handle: Handle,
     system_table: *const SystemTable,
     node_cfg: MetalNodeConfig,
@@ -1730,6 +2061,8 @@ pub unsafe fn run_uefi_app<A: MetalApp>(
             let clients = build_core0_http_clients(&net);
             let clock = clients.clock;
             let http_client = clients.http_client;
+            let async_dns = clients.dns;
+            let async_tls_config = clients.tls_config;
 
             // Phase 3: Fetch EC2 IMDSv2 user-data, AZ, and UTC clock calibration.
             let (mut cfg, imds_ok) = fetch_imds_boot_config(
@@ -1845,8 +2178,11 @@ pub unsafe fn run_uefi_app<A: MetalApp>(
                 );
             }
 
-            // Phase 4: Spawn Core-0 async S3 worker and cross-node HTTP/HTTPS forwarding worker.
+            // Phase 4: Spawn Core-0 async S3 worker, cross-node HTTP/HTTPS forwarder,
+            // and off-control-loop DeferAsync task executor.
+            let async_http_client = http_client.clone();
             let s3_client = build_s3_client(&cfg, http_client, clock.clone(), tag).await;
+            let async_s3_client = s3_client.clone();
             let resolved_node_id = cfg.resolve_node_id(IpAddr::V4(local_ip));
             let local_ctrl_addr =
                 core::net::SocketAddr::new(IpAddr::V4(local_ip), cfg.mux_port.unwrap_or(cfg.swim_port));
@@ -1894,6 +2230,25 @@ pub unsafe fn run_uefi_app<A: MetalApp>(
                 fwd_rx,
                 bsp_shared.reply_txs.clone(),
                 Rc::clone(&fwd_inflight),
+            ));
+
+            let (async_tx, async_rx) = metal_unbounded_channel::<AsyncAppJob>();
+            let async_inflight = Rc::new(Cell::new(0usize));
+            let async_ctx = Rc::new(MetalAsyncTaskContext {
+                core_id: 0,
+                dns: async_dns,
+                http_client: async_http_client,
+                tls_config: async_tls_config,
+                clock: clock.clone(),
+                local_ip,
+                s3_client: async_s3_client,
+            });
+            let async_worker = spawn_local(async_app_worker_task::<R>(
+                async_ctx,
+                async_rx,
+                bsp_shared.shard_txs.clone(),
+                bsp_shared.reply_txs.clone(),
+                Rc::clone(&async_inflight),
             ));
 
             // Phase 5: Initialize generic ClusterEngine<A::Partition>, A::default(),
@@ -2183,6 +2538,19 @@ pub unsafe fn run_uefi_app<A: MetalApp>(
                                 wal_payload,
                             ));
                         }
+                        Core0Cmd::RunAsyncApp {
+                            owner_core,
+                            reply_core,
+                            token,
+                            task,
+                        } => {
+                            let _ = async_tx.try_send(AsyncAppJob::Run {
+                                owner_core,
+                                reply_core,
+                                token,
+                                task,
+                            });
+                        }
                         #[cfg(feature = "qemu-exit")]
                         Core0Cmd::ShutdownRequested => {
                             if shutdown_at_ms.is_none() {
@@ -2197,104 +2565,187 @@ pub unsafe fn run_uefi_app<A: MetalApp>(
                     .or_else(|| core0_shard_rx.try_recv().ok())
                 {
                     had_async_done = true;
-                    if let ShardMsg::HttpForward {
-                        reply_core,
-                        token,
-                        method,
-                        path,
-                        raw_path,
-                        body,
-                        forwarded,
-                        no_forward,
-                    } = msg
-                    {
-                        let app_req = AppRequest {
-                            method: &method,
-                            path: &path,
-                            raw_path: &raw_path,
-                            body: &body,
+                    match msg {
+                        ShardMsg::HttpForward {
+                            reply_core,
+                            token,
+                            method,
+                            path,
+                            raw_path,
+                            body,
                             forwarded,
                             no_forward,
-                        };
-                        let (outcome, acts) =
-                            engine.dispatch_http(&mut app, &app_req, now().as_nanos());
-                        match outcome {
-                            AppOutcome::Respond(resp) => {
-                                pending_actions.extend(acts);
-                                if let Some(rtx) = bsp_shared.reply_txs.get(reply_core) {
-                                    let _ = rtx.try_send(ForwardDone {
-                                        token,
-                                        status: resp.status,
-                                        content_type: resp.content_type,
-                                        body: resp.body,
-                                    });
+                        } => {
+                            let app_req = AppRequest {
+                                method: &method,
+                                path: &path,
+                                raw_path: &raw_path,
+                                body: &body,
+                                forwarded,
+                                no_forward,
+                            };
+                            let (outcome, acts) =
+                                engine.dispatch_http(&mut app, &app_req, now().as_nanos());
+                            match outcome {
+                                AppOutcome::Respond(resp) => {
+                                    pending_actions.extend(acts);
+                                    if let Some(rtx) = bsp_shared.reply_txs.get(reply_core) {
+                                        let _ = rtx.try_send(ForwardDone::new(token, resp));
+                                    }
                                 }
-                            }
-                            AppOutcome::PersistThenRespond {
-                                tablet_id,
-                                epoch,
-                                lsn,
-                                response,
-                            } => {
-                                let resp = complete_core0_persist_then_respond(
-                                    &mut engine,
-                                    &mut wal,
-                                    acts,
-                                    &mut pending_actions,
+                                AppOutcome::PersistThenRespond {
                                     tablet_id,
                                     epoch,
                                     lsn,
                                     response,
-                                );
-                                if let Some(rtx) = bsp_shared.reply_txs.get(reply_core) {
-                                    let _ = rtx.try_send(ForwardDone {
-                                        token,
-                                        status: resp.status,
-                                        content_type: resp.content_type,
-                                        body: resp.body,
-                                    });
+                                } => {
+                                    let resp = complete_core0_persist_then_respond(
+                                        &mut engine,
+                                        &mut wal,
+                                        acts,
+                                        &mut pending_actions,
+                                        tablet_id,
+                                        epoch,
+                                        lsn,
+                                        response,
+                                    );
+                                    if let Some(rtx) = bsp_shared.reply_txs.get(reply_core) {
+                                        let _ = rtx.try_send(ForwardDone::new(token, resp));
+                                    }
                                 }
-                            }
-                            AppOutcome::DeferDurableS3 {
-                                durable_write_id,
-                                response,
-                                ..
-                            } => {
-                                core0_pending_durable.insert(
+                                AppOutcome::DeferDurableS3 {
                                     durable_write_id,
-                                    PendingMetalDurableS3 {
+                                    response,
+                                    ..
+                                } => {
+                                    core0_pending_durable.insert(
+                                        durable_write_id,
+                                        PendingMetalDurableS3 {
+                                            reply_core,
+                                            token,
+                                            response,
+                                        },
+                                    );
+                                    pending_actions.extend(acts);
+                                }
+                                AppOutcome::DeferAsync(task) => {
+                                    pending_actions.extend(acts);
+                                    let _ = async_tx.try_send(AsyncAppJob::Run {
+                                        owner_core: 0,
                                         reply_core,
                                         token,
-                                        response,
-                                    },
-                                );
-                                pending_actions.extend(acts);
-                            }
-                            AppOutcome::Forward { owner_http_addr, .. } => {
-                                pending_actions.extend(acts);
-                                core0_fwd_remote = core0_fwd_remote.saturating_add(1);
-                                fwd_inflight.set(fwd_inflight.get().saturating_add(1));
-                                let _ = fwd_tx.try_send(ForwardJob::Proxy {
-                                    reply_core,
-                                    token,
-                                    owner_addr: owner_http_addr,
-                                    method,
-                                    raw_path,
-                                    body,
-                                });
-                            }
-                            AppOutcome::ForwardLocalCore { .. } => {
-                                pending_actions.extend(acts);
-                                if let Some(rtx) = bsp_shared.reply_txs.get(reply_core) {
-                                    let _ = rtx.try_send(ForwardDone {
-                                        token,
-                                        status: "503 Service Unavailable",
-                                        content_type: "application/json",
-                                        body: b"{\"error\":\"shard_routing_changed\"}\n".to_vec(),
+                                        task,
                                     });
+                                }
+                                AppOutcome::Forward { owner_http_addr, .. } => {
+                                    pending_actions.extend(acts);
+                                    core0_fwd_remote = core0_fwd_remote.saturating_add(1);
+                                    fwd_inflight.set(fwd_inflight.get().saturating_add(1));
+                                    let _ = fwd_tx.try_send(ForwardJob::Proxy {
+                                        reply_core,
+                                        token,
+                                        owner_addr: owner_http_addr,
+                                        method,
+                                        raw_path,
+                                        body,
+                                    });
+                                }
+                                AppOutcome::ForwardLocalCore { .. } => {
+                                    pending_actions.extend(acts);
+                                    if let Some(rtx) = bsp_shared.reply_txs.get(reply_core) {
+                                        let _ = rtx.try_send(ForwardDone::new(
+                                            token,
+                                            AppResponse::error_json(
+                                                "503 Service Unavailable",
+                                                "shard_routing_changed",
+                                            ),
+                                        ));
+                                    }
                                 }
                             }
                         }
+                        ShardMsg::AsyncAppComplete {
+                            reply_core,
+                            token,
+                            task,
+                            result,
+                        } => {
+                            let (outcome, acts) = engine.dispatch_async_complete(
+                                &mut app,
+                                &task,
+                                result,
+                                now().as_nanos(),
+                            );
+                            match outcome {
+                                AppOutcome::Respond(resp) => {
+                                    pending_actions.extend(acts);
+                                    if let Some(rtx) = bsp_shared.reply_txs.get(reply_core) {
+                                        let _ = rtx.try_send(ForwardDone::new(token, resp));
+                                    }
+                                }
+                                AppOutcome::PersistThenRespond {
+                                    tablet_id,
+                                    epoch,
+                                    lsn,
+                                    response,
+                                } => {
+                                    let resp = complete_core0_persist_then_respond(
+                                        &mut engine,
+                                        &mut wal,
+                                        acts,
+                                        &mut pending_actions,
+                                        tablet_id,
+                                        epoch,
+                                        lsn,
+                                        response,
+                                    );
+                                    if let Some(rtx) = bsp_shared.reply_txs.get(reply_core) {
+                                        let _ = rtx.try_send(ForwardDone::new(token, resp));
+                                    }
+                                }
+                                AppOutcome::DeferDurableS3 {
+                                    durable_write_id,
+                                    response,
+                                    ..
+                                } => {
+                                    core0_pending_durable.insert(
+                                        durable_write_id,
+                                        PendingMetalDurableS3 {
+                                            reply_core,
+                                            token,
+                                            response,
+                                        },
+                                    );
+                                    pending_actions.extend(acts);
+                                }
+                                AppOutcome::DeferAsync(_) => {
+                                    pending_actions.extend(acts);
+                                    if let Some(rtx) = bsp_shared.reply_txs.get(reply_core) {
+                                        let _ = rtx.try_send(ForwardDone::new(
+                                            token,
+                                            AppResponse::error_json(
+                                                "500 Internal Server Error",
+                                                "nested_defer_async_not_supported",
+                                            ),
+                                        ));
+                                    }
+                                }
+                                AppOutcome::Forward { .. }
+                                | AppOutcome::ForwardLocalCore { .. } => {
+                                    pending_actions.extend(acts);
+                                    if let Some(rtx) = bsp_shared.reply_txs.get(reply_core) {
+                                        let _ = rtx.try_send(ForwardDone::new(
+                                            token,
+                                            AppResponse::error_json(
+                                                "503 Service Unavailable",
+                                                "ownership_changed_after_async",
+                                            ),
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
                     }
                 }
 
@@ -2360,12 +2811,7 @@ pub unsafe fn run_uefi_app<A: MetalApp>(
                     .or_else(|| core0_done_rx.try_recv().ok())
                 {
                     had_async_done = true;
-                    let _ = app_server.complete_deferred(
-                        done.token,
-                        done.status,
-                        done.content_type,
-                        &done.body,
-                    );
+                    let _ = app_server.complete_deferred_response(done.token, &done.resp);
                 }
 
                 // 4. Advance periodic ClusterEngine + MetalApp timers every 20ms.
@@ -2548,12 +2994,7 @@ pub unsafe fn run_uefi_app<A: MetalApp>(
                             match outcome {
                                 AppOutcome::Respond(resp) => {
                                     app_http_actions.extend(actions);
-                                    responder.respond(
-                                        resp.status,
-                                        resp.content_type,
-                                        &resp.body,
-                                        req.keep_alive,
-                                    );
+                                    responder.respond_http(&resp, req.keep_alive);
                                 }
                                 AppOutcome::PersistThenRespond {
                                     tablet_id,
@@ -2571,12 +3012,7 @@ pub unsafe fn run_uefi_app<A: MetalApp>(
                                         lsn,
                                         response,
                                     );
-                                    responder.respond(
-                                        resp.status,
-                                        resp.content_type,
-                                        &resp.body,
-                                        req.keep_alive,
-                                    );
+                                    responder.respond_http(&resp, req.keep_alive);
                                 }
                                 AppOutcome::DeferDurableS3 {
                                     durable_write_id,
@@ -2593,6 +3029,16 @@ pub unsafe fn run_uefi_app<A: MetalApp>(
                                         },
                                     );
                                     app_http_actions.extend(actions);
+                                }
+                                AppOutcome::DeferAsync(task) => {
+                                    app_http_actions.extend(actions);
+                                    let token = responder.defer(req.keep_alive);
+                                    let _ = async_tx.try_send(AsyncAppJob::Run {
+                                        owner_core: 0,
+                                        reply_core: 0,
+                                        token,
+                                        task,
+                                    });
                                 }
                                 AppOutcome::ForwardLocalCore { target_core, .. } => {
                                     app_http_actions.extend(actions);
@@ -2708,6 +3154,8 @@ pub unsafe fn run_uefi_app<A: MetalApp>(
                     }
                     let _ = fwd_tx.try_send(ForwardJob::Stop);
                     fwd_worker.await;
+                    let _ = async_tx.try_send(AsyncAppJob::Stop);
+                    async_worker.await;
                     for q in 1..local_shards {
                         if let Some(tx) = bsp_shared.shard_txs.get(q) {
                             let _ = tx.try_send(ShardMsg::Stop);
@@ -2732,7 +3180,11 @@ pub unsafe fn run_uefi_app<A: MetalApp>(
                     || !core0_done_rx.is_empty()
                     || !core0_cmd_rx.is_empty();
 
-                if s3_inflight > 0 || fwd_inflight.get() > 0 || transport.uses_async_net_tasks() {
+                if s3_inflight > 0
+                    || fwd_inflight.get() > 0
+                    || async_inflight.get() > 0
+                    || transport.uses_async_net_tasks()
+                {
                     if busy {
                         yield_now().await;
                     } else {
@@ -3137,12 +3589,7 @@ fn dispatch_actions<P: PartitionState>(
                     if let Some(p) = pending
                         && let Some(rtx) = reply_txs.get(p.reply_core)
                     {
-                        let _ = rtx.try_send(ForwardDone {
-                            token: p.token,
-                            status: resp.status,
-                            content_type: resp.content_type,
-                            body: resp.body,
-                        });
+                        let _ = rtx.try_send(ForwardDone::new(p.token, resp));
                     }
                 } else {
                     let needs_fb = ap_fallback_wal_flags

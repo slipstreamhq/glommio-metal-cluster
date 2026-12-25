@@ -9,9 +9,9 @@ repository.workspace   = true
 description  = "Flink-inspired live cluster, partition migration, S3 snapshot, and AWS EC2 observer web UI for Glommio bare-metal and actor clusters."
 
 [dependencies]
-cluster-core            = { git = "https://github.com/slipstreamhq/cluster-core.git", rev = "981476c", default-features = false }
+cluster-core            = { git = "https://github.com/slipstreamhq/cluster-core.git", rev = "3d0e640", default-features = false }
 glommio-cluster-inspect = { git = "https://github.com/slipstreamhq/cluster-inspect.git", rev = "57ba523" }
-http1-core              = { git = "https://github.com/slipstreamhq/http1-core.git", rev = "1a699c6" }
-s3-core                 = { git = "https://github.com/slipstreamhq/s3-core.git", rev = "de6b0df" }
+http1-core              = { git = "https://github.com/slipstreamhq/http1-core.git", rev = "361ab8a" }
+s3-core                 = { git = "https://github.com/slipstreamhq/s3-core.git", rev = "69a8fa6" }
 serde                   = { version = "1", features = ["derive"] }
 serde_json              = "1"

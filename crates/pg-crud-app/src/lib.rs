@@ -19,8 +19,10 @@ extern crate alloc;
 
 use alloc::{format, string::String, vec::Vec};
 
-pub use http1_core::HttpResponse as PgCrudResponse;
-use pg_client_core::portable::{PgParam, PgRow, PgWireError, SqlExecutor};
+pub use http1_core::{
+    HttpResponse as PgCrudResponse, OwnedHttpRequest, PortableRouter, RouteContext,
+};
+use pg_client_core::portable::{PgParam, PgRow, PgWireError, SqlExecutor, SqlPool};
 use serde::{Deserialize, Serialize};
 
 #[derive(Serialize)]
@@ -73,6 +75,102 @@ pub async fn ensure_schema(exec: &mut impl SqlExecutor) -> Result<(), PgWireErro
         )",
     )
     .await
+}
+
+/// Builds a portable `#![no_std]` [`PortableRouter`] exposing the full PostgreSQL
+/// CRUD REST API over any [`SqlPool`] (`LocalPgPool<MetalPgStream>` on bare-metal
+/// UEFI, `glommio-postgres` on Linux `io_uring`, or `pg-client-tokio` on Tokio).
+///
+/// Supports `GET /`, `GET /health`, `GET /items`, `POST /items`, `GET /items/:id`,
+/// `PUT /items/:id`, and `DELETE /items/:id` with automatic `HEAD` fallback and
+/// `405 Method Not Allowed` (`Allow` header).
+#[must_use]
+pub fn pg_crud_router<P: SqlPool + 'static>() -> PortableRouter<P> {
+    PortableRouter::<P>::new()
+        .get("/", |_ctx, _pool| async move {
+            PgCrudResponse::json(
+                "200 OK",
+                String::from(
+                    "{\"service\":\"glommio-metal-pg-crud\",\"framework\":\"none\",\
+                     \"endpoints\":[\"GET /health\",\"GET /items\",\"POST /items\",\
+                     \"GET /items/<id>\",\"PUT /items/<id>\",\"DELETE /items/<id>\"]}",
+                ),
+            )
+        })
+        .get("/health", |_ctx, pool| {
+            let pool = pool.clone();
+            async move {
+                let mut session = match pool.checkout().await {
+                    Ok(s) => s,
+                    Err(err) => return PgCrudResponse::service_unavailable(&format!("{err}")),
+                };
+                match session.query_one("SELECT 1", &[]).await {
+                    Ok(_) => {
+                        PgCrudResponse::json("200 OK", String::from("{\"ok\":true,\"db\":\"connected\"}"))
+                    }
+                    Err(err) => PgCrudResponse::service_unavailable(&format!("{err}")),
+                }
+            }
+        })
+        .get("/items", |_ctx, pool| {
+            let pool = pool.clone();
+            async move {
+                let mut session = match pool.checkout().await {
+                    Ok(s) => s,
+                    Err(err) => return PgCrudResponse::service_unavailable(&format!("{err}")),
+                };
+                handle_http_request(&mut session, "GET", "/items", &[]).await
+            }
+        })
+        .post("/items", |ctx, pool| {
+            let pool = pool.clone();
+            async move {
+                let mut session = match pool.checkout().await {
+                    Ok(s) => s,
+                    Err(err) => return PgCrudResponse::service_unavailable(&format!("{err}")),
+                };
+                handle_http_request(&mut session, "POST", "/items", ctx.body()).await
+            }
+        })
+        .get("/items/:id", |ctx, pool| {
+            let pool = pool.clone();
+            async move {
+                let Some(id) = ctx.param_parse::<i64>("id") else {
+                    return PgCrudResponse::bad_request("invalid numeric item id");
+                };
+                let mut session = match pool.checkout().await {
+                    Ok(s) => s,
+                    Err(err) => return PgCrudResponse::service_unavailable(&format!("{err}")),
+                };
+                handle_item_by_id(&mut session, "GET", id, &[]).await
+            }
+        })
+        .put("/items/:id", |ctx, pool| {
+            let pool = pool.clone();
+            async move {
+                let Some(id) = ctx.param_parse::<i64>("id") else {
+                    return PgCrudResponse::bad_request("invalid numeric item id");
+                };
+                let mut session = match pool.checkout().await {
+                    Ok(s) => s,
+                    Err(err) => return PgCrudResponse::service_unavailable(&format!("{err}")),
+                };
+                handle_item_by_id(&mut session, "PUT", id, ctx.body()).await
+            }
+        })
+        .delete("/items/:id", |ctx, pool| {
+            let pool = pool.clone();
+            async move {
+                let Some(id) = ctx.param_parse::<i64>("id") else {
+                    return PgCrudResponse::bad_request("invalid numeric item id");
+                };
+                let mut session = match pool.checkout().await {
+                    Ok(s) => s,
+                    Err(err) => return PgCrudResponse::service_unavailable(&format!("{err}")),
+                };
+                handle_item_by_id(&mut session, "DELETE", id, &[]).await
+            }
+        })
 }
 
 /// Dispatches an HTTP CRUD request against PostgreSQL via any [`SqlExecutor`].
@@ -400,6 +498,103 @@ mod tests {
             assert_eq!(del.status, "200 OK");
             let missing = handle_http_request(&mut db, "GET", "/items/1", &[]).await;
             assert_eq!(missing.status, "404 Not Found");
+        });
+    }
+
+    #[test]
+    fn portable_router_crud_head_and_405_over_sql_pool() {
+        use alloc::rc::Rc;
+        use core::cell::RefCell;
+        use pg_client_core::portable::SqlSession;
+
+        #[derive(Clone, Default)]
+        struct MockPool(Rc<RefCell<MockItemDb>>);
+
+        struct MockSession(Rc<RefCell<MockItemDb>>);
+
+        impl SqlExecutor for MockSession {
+            async fn batch_execute(&mut self, sql: &str) -> Result<(), PgWireError> {
+                let mut db = core::mem::take(&mut *self.0.borrow_mut());
+                let res = db.batch_execute(sql).await;
+                *self.0.borrow_mut() = db;
+                res
+            }
+            async fn query(
+                &mut self,
+                sql: &str,
+                params: &[PgParam<'_>],
+            ) -> Result<Vec<PgRow>, PgWireError> {
+                let mut db = core::mem::take(&mut *self.0.borrow_mut());
+                let res = db.query(sql, params).await;
+                *self.0.borrow_mut() = db;
+                res
+            }
+            async fn execute(
+                &mut self,
+                sql: &str,
+                params: &[PgParam<'_>],
+            ) -> Result<u64, PgWireError> {
+                let mut db = core::mem::take(&mut *self.0.borrow_mut());
+                let res = db.execute(sql, params).await;
+                *self.0.borrow_mut() = db;
+                res
+            }
+        }
+
+        impl SqlSession for MockSession {
+            async fn begin(&mut self) -> Result<(), PgWireError> {
+                Ok(())
+            }
+            async fn commit(&mut self) -> Result<(), PgWireError> {
+                Ok(())
+            }
+            async fn rollback(&mut self) -> Result<(), PgWireError> {
+                Ok(())
+            }
+        }
+
+        impl SqlPool for MockPool {
+            type Session<'a> = MockSession;
+
+            async fn checkout(&self) -> Result<Self::Session<'_>, PgWireError> {
+                Ok(MockSession(Rc::clone(&self.0)))
+            }
+        }
+
+        let pool = MockPool::default();
+        let router = pg_crud_router::<MockPool>();
+        block_on_ready(async {
+            let created = router
+                .dispatch(
+                    OwnedHttpRequest::new("POST", "/items", br#"{"name":"ena","qty":2}"#.to_vec()),
+                    &pool,
+                )
+                .await;
+            assert_eq!(created.status, "201 Created");
+
+            let got = router
+                .dispatch(OwnedHttpRequest::new("GET", "/items/1", Vec::new()), &pool)
+                .await;
+            assert_eq!(got.status, "200 OK");
+            assert_eq!(
+                core::str::from_utf8(&got.body).unwrap(),
+                r#"{"id":1,"name":"ena","qty":2}"#
+            );
+
+            // HEAD fallback automatically strips body.
+            let head = router
+                .dispatch(OwnedHttpRequest::new("HEAD", "/items/1", Vec::new()), &pool)
+                .await;
+            assert_eq!(head.status, "200 OK");
+            assert!(head.body.is_empty());
+
+            // PATCH /items/1 returns 405 with Allow header.
+            let mna = router
+                .dispatch(OwnedHttpRequest::new("PATCH", "/items/1", Vec::new()), &pool)
+                .await;
+            assert_eq!(mna.status, "405 Method Not Allowed");
+            let allow = mna.headers.get("allow").expect("Allow header");
+            assert!(allow.contains("GET") && allow.contains("PUT") && allow.contains("DELETE"));
         });
     }
 }

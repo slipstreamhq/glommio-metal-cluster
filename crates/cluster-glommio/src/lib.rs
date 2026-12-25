@@ -33,11 +33,14 @@ pub use crate::quic::GlommioQuicConfig;
 pub use crate::tls::{DEFAULT_CLUSTER_MUX_ALPN, GlommioTlsConfig};
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{BTreeMap, HashMap},
+    fmt,
+    future::Future,
     io,
     net::{IpAddr, SocketAddr},
     path::PathBuf,
+    pin::Pin,
     rc::Rc,
     sync::{
         Arc,
@@ -52,11 +55,12 @@ use std::{
 use cluster_core::InboundControl;
 use cluster_core::{
     AppOutcome, AppRequest, AppResponse, BootstrapStepOutcome, ClusterAction, ClusterBootConfig,
-    ClusterEngine, ControlChannel, ControlEnvelope, DiscoveryObject, DiscoveryObjectStore,
-    DiscoveryStoreError, MetalApp, MuxFrame, MuxFrameDecoder, MuxOutboundQueue, NodeRuntimeInfo,
-    PeerAddrFilter, PeerCapabilities, S3DiscoveryConfig, S3DiscoveryOrchestrator, SeedPeer,
-    SharedPolicyHook, TransportCapabilities, encode_forwarded_request_head, encode_mux_frame,
-    gc_obsolete_snapshots, http_status_line, hydrate_latest_snapshot,
+    ClusterEngine, ControlChannel, ControlEnvelope, DeferredAppTask, DiscoveryObject,
+    DiscoveryObjectStore, DiscoveryStoreError, MetalApp, MuxFrame, MuxFrameDecoder,
+    MuxOutboundQueue, NodeRuntimeInfo, PeerAddrFilter, PeerCapabilities, S3DiscoveryConfig,
+    S3DiscoveryOrchestrator, SeedPeer, SharedPolicyHook, TransportCapabilities,
+    encode_forwarded_request_head, encode_mux_frame, gc_obsolete_snapshots, http_status_line,
+    hydrate_latest_snapshot,
 };
 use crate::wal::GlommioAsyncWal;
 use futures_lite::{
@@ -72,7 +76,7 @@ use glommio::{
 use glommio_cluster_inspect::{AdminConfig, AdminMode, NvmeInspect};
 use http1_core::{
     Http1Error, Http1ResponseDecoder, ParsedUrl, encode_request_head, encode_response,
-    find_header_end, parse_content_length, parse_request_head,
+    encode_response_with_headers, find_header_end, parse_content_length, parse_request_head,
 };
 use s3_core::{
     ObjectStore, ObjectStoreError, PutCondition, S3Client, S3Clock, S3CoreConfig, S3HttpClient,
@@ -89,6 +93,16 @@ const MUX_RECONNECT_BACKOFF: Duration = Duration::from_millis(80);
 const MUX_OUTBOUND_QUEUE_CAP: usize = 256;
 const DEFAULT_DISCOVERY_POLL_INTERVAL: Duration = Duration::from_secs(2);
 const DEFAULT_DISCOVERY_BOOTSTRAP_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_CONCURRENT_ASYNC_APP_TASKS: usize = 64;
+
+/// Boxed shard-local (`!Send`-capable) future returned by [`GlommioAsyncAppHandler`]
+/// for [`AppOutcome::DeferAsync`] off-control-loop I/O.
+pub type GlommioAsyncAppFuture = Pin<Box<dyn Future<Output = Result<Vec<u8>, String>>>>;
+
+/// Host-supplied asynchronous executor callback handling [`AppOutcome::DeferAsync`]
+/// tasks concurrently on the Glommio `io_uring` thread without stalling Raft/SWIM.
+pub type GlommioAsyncAppHandler =
+    Arc<dyn Fn(DeferredAppTask) -> GlommioAsyncAppFuture + Send + Sync>;
 
 /// Ops-selectable Linux `io_uring` control-plane transport backend.
 #[derive(Clone, Debug, Default)]
@@ -287,7 +301,7 @@ async fn send_s3_http_once(
 }
 
 /// Configuration for hosting a [`ClusterEngine`] + [`MetalApp`] node on Linux `io_uring` Glommio.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct GlommioHostConfig {
     /// Cluster topology, Ops policy, ports, seeds, admin, and S3 configuration.
     pub boot: ClusterBootConfig,
@@ -318,6 +332,34 @@ pub struct GlommioHostConfig {
     /// Optional custom enterprise [`cluster_core::PolicyHook`] for transport
     /// validation, dynamic peer admission, and Jepsen fault-injection hooks.
     pub policy_hook: Option<SharedPolicyHook>,
+    /// Optional off-control-loop async I/O handler invoked whenever
+    /// [`cluster_core::PartitionedApp::handle_http`] returns [`AppOutcome::DeferAsync`].
+    pub async_handler: Option<GlommioAsyncAppHandler>,
+}
+
+impl fmt::Debug for GlommioHostConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut s = f.debug_struct("GlommioHostConfig");
+        s.field("boot", &self.boot)
+            .field("bind_ip", &self.bind_ip)
+            .field("transport", &self.transport)
+            .field("data_dir", &self.data_dir)
+            .field("node_epoch", &self.node_epoch)
+            .field("tick_interval", &self.tick_interval)
+            .field("http_timeout", &self.http_timeout)
+            .field("max_http_body_bytes", &self.max_http_body_bytes)
+            .field("ring_depth", &self.ring_depth)
+            .field("discovery_poll_interval", &self.discovery_poll_interval)
+            .field(
+                "discovery_bootstrap_timeout",
+                &self.discovery_bootstrap_timeout,
+            );
+        #[cfg(feature = "tls")]
+        s.field("has_app_tls", &self.app_tls.is_some());
+        s.field("has_policy_hook", &self.policy_hook.is_some())
+            .field("has_async_handler", &self.async_handler.is_some())
+            .finish()
+    }
 }
 
 impl GlommioHostConfig {
@@ -339,7 +381,19 @@ impl GlommioHostConfig {
             #[cfg(feature = "tls")]
             app_tls: None,
             policy_hook: None,
+            async_handler: None,
         }
+    }
+
+    /// Attaches an asynchronous off-control-loop I/O handler for [`AppOutcome::DeferAsync`].
+    #[must_use]
+    pub fn with_async_handler<F, Fut>(mut self, handler: F) -> Self
+    where
+        F: Fn(DeferredAppTask) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<Vec<u8>, String>> + 'static,
+    {
+        self.async_handler = Some(Arc::new(move |task| Box::pin(handler(task))));
+        self
     }
 
     /// Overrides the periodic S3 dynamic membership poll interval.
@@ -610,6 +664,8 @@ struct NodeState<A: MetalApp> {
     wal: Option<GlommioAsyncWal>,
     pending_durable_s3: BTreeMap<u64, PendingDurableReply>,
     staged_write_waiters: Vec<LocalSender<()>>,
+    async_handler: Option<GlommioAsyncAppHandler>,
+    async_inflight: Rc<Cell<usize>>,
     boot_instant: Instant,
     app_requests: u64,
     rx_packets: u64,
@@ -1049,6 +1105,8 @@ async fn run_glommio_cluster_node_inner<A: MetalApp + 'static>(
         wal,
         pending_durable_s3: BTreeMap::new(),
         staged_write_waiters: Vec::new(),
+        async_handler: cfg.async_handler.clone(),
+        async_inflight: Rc::new(Cell::new(0)),
         boot_instant: Instant::now(),
         app_requests: 0,
         rx_packets: 0,
@@ -2281,11 +2339,136 @@ async fn handle_http_conn<A: MetalApp + 'static>(
         }
     };
     match outcome {
-        AppOutcome::Respond(resp) => {
+        AppOutcome::DeferAsync(task) => {
             if !actions.is_empty() {
                 execute_actions(actions, &state, &sender, &s3_tx).await;
             }
-            write_response(&mut stream, resp.status, resp.content_type, &resp.body).await?;
+            let (handler, inflight) = {
+                let st = state.borrow();
+                (st.async_handler.clone(), Rc::clone(&st.async_inflight))
+            };
+            let async_result = match handler {
+                Some(h) => {
+                    let cur = inflight.get();
+                    if cur >= MAX_CONCURRENT_ASYNC_APP_TASKS {
+                        let resp = AppResponse::error_json(
+                            "429 Too Many Requests",
+                            "async_io_concurrency_limit",
+                        );
+                        write_http_response(&mut stream, &resp).await?;
+                        return Ok(());
+                    }
+                    inflight.set(cur + 1);
+                    let _guard = AsyncInflightGuard(inflight);
+                    h(task.clone()).await
+                }
+                None => Err(String::from("async_io_handler_not_configured")),
+            };
+
+            let (post_outcome, post_actions) = loop {
+                let mut wait_rx = None;
+                let (out, acts) = {
+                    let mut st = state.borrow_mut();
+                    let now_ns = st.now_ns();
+                    let NodeState { engine, app, .. } = &mut *st;
+                    let (out, acts) = engine.dispatch_async_complete(
+                        app,
+                        &task,
+                        async_result.clone(),
+                        now_ns,
+                    );
+                    if acts.is_empty()
+                        && matches!(
+                            &out,
+                            AppOutcome::Respond(r)
+                                if r.status == "503 Service Unavailable" && r.body == busy_body
+                        )
+                        && Instant::now() < dispatch_deadline
+                    {
+                        let (tx, rx) = local_channel::new_bounded::<()>(1);
+                        st.staged_write_waiters.push(tx);
+                        wait_rx = Some(rx);
+                    }
+                    (out, acts)
+                };
+                let Some(rx) = wait_rx else {
+                    break (out, acts);
+                };
+                let Some(rem) = dispatch_deadline.checked_duration_since(Instant::now()) else {
+                    break (out, acts);
+                };
+                if glommio::future::timeout(rem, rx.recv()).await.is_err() {
+                    break (out, acts);
+                }
+            };
+            finish_http_outcome(
+                post_outcome,
+                post_actions,
+                &mut stream,
+                &state,
+                &sender,
+                &s3_tx,
+                &method,
+                &raw_path,
+                &body,
+                timeout,
+                max_body,
+                #[cfg(feature = "tls")]
+                fwd_tls.as_ref(),
+            )
+            .await?;
+        }
+        other => {
+            finish_http_outcome(
+                other,
+                actions,
+                &mut stream,
+                &state,
+                &sender,
+                &s3_tx,
+                &method,
+                &raw_path,
+                &body,
+                timeout,
+                max_body,
+                #[cfg(feature = "tls")]
+                fwd_tls.as_ref(),
+            )
+            .await?;
+        }
+    }
+    Ok(())
+}
+
+struct AsyncInflightGuard(Rc<Cell<usize>>);
+
+impl Drop for AsyncInflightGuard {
+    fn drop(&mut self) {
+        self.0.set(self.0.get().saturating_sub(1));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn finish_http_outcome<A: MetalApp + 'static>(
+    outcome: AppOutcome,
+    actions: Vec<ClusterAction>,
+    stream: &mut GlommioConnStream,
+    state: &Rc<RefCell<NodeState<A>>>,
+    sender: &Rc<ControlSender>,
+    s3_tx: &Option<Rc<LocalSender<S3Job>>>,
+    method: &str,
+    raw_path: &str,
+    body: &[u8],
+    timeout: Duration,
+    max_body: usize,
+    #[cfg(feature = "tls")] fwd_tls: Option<&GlommioTlsConfig>,
+) -> io::Result<()> {
+    match outcome {
+        AppOutcome::Respond(resp) => {
+            if !actions.is_empty() {
+                execute_actions(actions, state, sender, s3_tx).await;
+            }
+            write_http_response(stream, &resp).await?;
         }
         AppOutcome::PersistThenRespond {
             tablet_id,
@@ -2297,8 +2480,8 @@ async fn handle_http_conn<A: MetalApp + 'static>(
             // so HTTP timeout or client drop never leaks `staged_writes` or
             // diverges on-disk WAL from in-memory state.
             let (reply_tx, reply_rx) = local_channel::new_bounded::<AppResponse>(1);
-            let st_bg = Rc::clone(&state);
-            let snd_bg = Rc::clone(&sender);
+            let st_bg = Rc::clone(state);
+            let snd_bg = Rc::clone(sender);
             let s3_bg = s3_tx.clone();
             glommio::spawn_local(async move {
                 let exec_res = if !actions.is_empty() {
@@ -2333,13 +2516,7 @@ async fn handle_http_conn<A: MetalApp + 'static>(
                 Some(resp) => resp,
                 None => AppResponse::error_json("503 Service Unavailable", "wal_task_cancelled"),
             };
-            write_response(
-                &mut stream,
-                final_resp.status,
-                final_resp.content_type,
-                &final_resp.body,
-            )
-            .await?;
+            write_http_response(stream, &final_resp).await?;
         }
         AppOutcome::DeferDurableS3 {
             durable_write_id,
@@ -2355,7 +2532,7 @@ async fn handle_http_conn<A: MetalApp + 'static>(
                     st.wake_staged_write_waiters();
                 }
                 let resp = AppResponse::error_json("503 Service Unavailable", "s3_not_enabled");
-                write_response(&mut stream, resp.status, resp.content_type, &resp.body).await?;
+                write_http_response(stream, &resp).await?;
                 return Ok(());
             }
             let (tx, rx) = local_channel::new_bounded::<AppResponse>(1);
@@ -2367,7 +2544,7 @@ async fn handle_http_conn<A: MetalApp + 'static>(
                 },
             );
             if !actions.is_empty() {
-                execute_actions(actions, &state, &sender, &s3_tx).await;
+                execute_actions(actions, state, sender, s3_tx).await;
             }
             let final_resp = match glommio::future::timeout(timeout, rx.recv()).await {
                 Ok(Some(r)) => r,
@@ -2379,45 +2556,46 @@ async fn handle_http_conn<A: MetalApp + 'static>(
                     AppResponse::error_json("504 Gateway Timeout", "durable_s3_timeout")
                 }
             };
-            write_response(
-                &mut stream,
-                final_resp.status,
-                final_resp.content_type,
-                &final_resp.body,
-            )
-            .await?;
+            write_http_response(stream, &final_resp).await?;
+        }
+        AppOutcome::DeferAsync(_) => {
+            let resp = AppResponse::error_json(
+                "500 Internal Server Error",
+                "nested_defer_async_not_supported",
+            );
+            write_http_response(stream, &resp).await?;
         }
         AppOutcome::Forward {
             owner_http_addr, ..
         } => {
             if !actions.is_empty() {
-                execute_actions(actions, &state, &sender, &s3_tx).await;
+                execute_actions(actions, state, sender, s3_tx).await;
             }
             match forward_http_request(
                 owner_http_addr,
-                &method,
-                &raw_path,
-                &body,
+                method,
+                raw_path,
+                body,
                 timeout,
                 max_body,
                 #[cfg(feature = "tls")]
-                fwd_tls.as_ref(),
+                fwd_tls,
             )
             .await
             {
                 Ok((status, ct, resp_body)) => {
-                    write_response(&mut stream, status, &ct, &resp_body).await?;
+                    write_response(stream, status, &ct, &resp_body).await?;
                 }
                 Err(err) => {
                     let resp =
                         AppResponse::error_json("502 Bad Gateway", &format!("forward_failed: {err}"));
-                    write_response(&mut stream, resp.status, resp.content_type, &resp.body).await?;
+                    write_http_response(stream, &resp).await?;
                 }
             }
         }
         AppOutcome::ForwardLocalCore { .. } => {
             let resp = AppResponse::service_unavailable("local shard forwarding not active");
-            write_response(&mut stream, resp.status, resp.content_type, &resp.body).await?;
+            write_http_response(stream, &resp).await?;
         }
     }
     Ok(())
@@ -2506,6 +2684,24 @@ async fn write_response(
 ) -> io::Result<()> {
     let mut wire = Vec::with_capacity(128 + body.len());
     encode_response(status, content_type, body, false, None, &mut wire);
+    stream.write_all(&wire).await?;
+    stream.flush().await
+}
+
+async fn write_http_response(
+    stream: &mut GlommioConnStream,
+    resp: &AppResponse,
+) -> io::Result<()> {
+    let mut wire = Vec::with_capacity(160 + resp.body.len());
+    encode_response_with_headers(
+        resp.status,
+        resp.content_type,
+        &resp.body,
+        false,
+        None,
+        resp.headers.as_slice(),
+        &mut wire,
+    );
     stream.write_all(&wire).await?;
     stream.flush().await
 }
