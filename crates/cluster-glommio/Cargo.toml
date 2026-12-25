@@ -16,7 +16,7 @@ tls     = ["cluster-core/tls", "dep:rustls", "dep:rustls-pki-types", "dep:webpki
 quic    = ["tls", "cluster-core/quic"]
 
 [dependencies]
-cluster-core            = { git = "https://github.com/slipstreamhq/cluster-core.git", rev = "3d0e640", features = ["std", "partitioned"] }
+cluster-core            = { git = "https://github.com/slipstreamhq/cluster-core.git", rev = "b16b735", features = ["std", "partitioned"] }
 futures-lite            = "2"
 glommio                 = { git = "https://github.com/glommio/glommio.git", rev = "689063b8" }
 glommio-cluster-inspect = { git = "https://github.com/slipstreamhq/cluster-inspect.git", rev = "57ba523" }
@@ -24,7 +24,7 @@ http1-core              = { git = "https://github.com/slipstreamhq/http1-core.gi
 journal-core            = { git = "https://github.com/slipstreamhq/journal-core.git", rev = "1a9ab33" }
 rustls                  = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
 rustls-pki-types        = { version = "1.13", optional = true }
-s3-core                 = { git = "https://github.com/slipstreamhq/s3-core.git", rev = "69a8fa6" }
+s3-core                 = { git = "https://github.com/slipstreamhq/s3-core.git", rev = "28ad683" }
 webpki-roots            = { version = "1", optional = true }
 
 [dev-dependencies]

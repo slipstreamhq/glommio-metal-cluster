@@ -13,13 +13,13 @@ default = []
 std     = ["actor-core/std", "http1-core/std", "serde/std", "serde_json/std"]
 
 [dependencies]
-actor-core = { git = "https://github.com/slipstreamhq/actor-core.git", rev = "c26654c", default-features = false }
+actor-core = { git = "https://github.com/slipstreamhq/actor-core.git", rev = "8c3e345", default-features = false }
 http1-core = { git = "https://github.com/slipstreamhq/http1-core.git", rev = "361ab8a", default-features = false }
 serde      = { version = "1", default-features = false, features = ["alloc", "derive"] }
 serde_json = { version = "1", default-features = false, features = ["alloc"] }
 
 [dev-dependencies]
-actor-core     = { git = "https://github.com/slipstreamhq/actor-core.git", rev = "c26654c", features = ["sim", "std"] }
-actor-store-s3 = { git = "https://github.com/slipstreamhq/s3-core.git", rev = "69a8fa6", features = ["std"] }
-s3-tokio       = { git = "https://github.com/slipstreamhq/s3-core.git", rev = "69a8fa6" }
+actor-core     = { git = "https://github.com/slipstreamhq/actor-core.git", rev = "8c3e345", features = ["sim", "std"] }
+actor-store-s3 = { git = "https://github.com/slipstreamhq/s3-core.git", rev = "28ad683", features = ["std"] }
+s3-tokio       = { git = "https://github.com/slipstreamhq/s3-core.git", rev = "28ad683" }
 tokio          = { version = "1", features = ["macros", "rt", "time"] }

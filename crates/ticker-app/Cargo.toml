@@ -13,6 +13,6 @@ default = ["std"]
 std     = ["cluster-core/std", "serde/std", "serde_json/std"]
 
 [dependencies]
-cluster-core = { git = "https://github.com/slipstreamhq/cluster-core.git", rev = "3d0e640", default-features = false, features = ["partitioned"] }
+cluster-core = { git = "https://github.com/slipstreamhq/cluster-core.git", rev = "b16b735", default-features = false, features = ["partitioned"] }
 serde                      = { version = "1", default-features = false, features = ["alloc", "derive"] }
 serde_json                 = { version = "1", default-features = false, features = ["alloc"] }
