@@ -24,7 +24,7 @@ http1-core              = { git = "https://github.com/slipstreamhq/http1-core.gi
 journal-core            = { git = "https://github.com/slipstreamhq/journal-core.git", rev = "1a9ab33" }
 rustls                  = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
 rustls-pki-types        = { version = "1.13", optional = true }
-s3-core                 = { git = "https://github.com/slipstreamhq/s3-core.git", rev = "9208dad" }
+s3-core                 = { git = "https://github.com/slipstreamhq/s3-core.git", rev = "de6b0df" }
 webpki-roots            = { version = "1", optional = true }
 
 [dev-dependencies]
